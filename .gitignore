@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Environment variables and secrets
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Local embedded PostgreSQL data (if used for local dev/testing)
+.pgdata/
+pgdata/
+
+# Store backups, exports, and real customer/inventory data
+*backup*.json
+store-backup*.json
+backups/
+exports/
+data/
+*.csv
+*.zip
+*.dump
+*.bak
+
+# Logs & OS files
+logs/
+*.log
+.DS_Store
+Thumbs.db

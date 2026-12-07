@@ -1,0 +1,32 @@
+{
+  "name": "bismillah-mobiles-store",
+  "version": "1.0.0",
+  "description": "Bismillah Mobiles store inventory, parties, and accounts web app with Node.js and PostgreSQL",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "migrate": "node src/migrate.js",
+    "hash-password": "node src/hash-password.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "keywords": [
+    "inventory",
+    "pos",
+    "accounting",
+    "postgresql",
+    "nodejs"
+  ],
+  "license": "ISC",
+  "dependencies": {
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "pg": "^8.20.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.3.16"
+  }
+}

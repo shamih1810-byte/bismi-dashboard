@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Bismillah Mobiles · Store Manager</title>
+  <style>
+    *{box-sizing:border-box}
+    :root{
+      --blue:#0d84e8;
+      --blue-dark:#075499;
+      --pale:#e9f2fc;
+      --red:#ed1c3d;
+      --red-soft:#fde8ec;
+      --green:#0c9b6e;
+      --pink:#eb576d;
+      --ink:#18263b;
+      --muted:#6b7a8c;
+      --line:#e7eef6;
+      --card-shadow:0 1px 4px rgba(18,38,63,.07);
+    }
+    html,body{margin:0;padding:0;min-height:100dvh;background:#fff;color:var(--ink);font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+    body.pale{background:var(--pale)}
+    button,input,select,textarea{font:inherit}
+    button{cursor:pointer;background:#fff;color:inherit;border:1px solid #d4dde7;border-radius:24px;padding:9px 16px;font-weight:600}
+    button:disabled{opacity:.55;cursor:not-allowed}
+    button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #62b7ff;outline-offset:1px}
+    input,select,textarea{width:100%;padding:10px 12px;border:1px solid #c7d3e0;border-radius:8px;color:var(--ink);background:#fff}
+    label{display:block;font-size:13px;color:var(--muted);margin:10px 0}
+    label input,label textarea,label select{margin-top:5px}
+
+    /* Sticky Mobile Header */
+    .topbar{position:sticky;top:0;z-index:20;background:#fff;border-bottom:1px solid #e4ecf4;padding-top:env(safe-area-inset-top)}
+    .topbar-inner{max-width:800px;margin:0 auto;height:54px;padding:0 10px;display:flex;align-items:center;gap:6px}
+    .topbar-title{flex:1;min-width:0;font-size:18px;font-weight:700;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .topbar-title.upper{text-transform:uppercase;font-size:16px;letter-spacing:.2px}
+    .icon-btn{width:40px;height:40px;padding:0;border:0;background:transparent;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;color:#273445;flex-shrink:0}
+    .icon-btn:hover{background:#f2f6fb}
+    .icon-btn svg{width:22px;height:22px;display:block}
+    .logo-pill{background:var(--blue);color:#fff;width:32px;height:32px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:13px;flex-shrink:0}
+
+    /* Main Shell */
+    main{max-width:800px;margin:0 auto;padding:0 0 calc(92px + env(safe-area-inset-bottom))}
+    .pad{padding:14px 16px}
+    .muted{color:var(--muted)}
+    .green{color:var(--green)}
+    .pink,.loss{color:var(--pink)}
+    .primary{background:#0079cc;color:#fff;border-color:transparent}
+    .red{background:var(--red);color:#fff;border-color:transparent}
+    .plain{border:0;background:transparent;padding:6px 8px}
+    .line{display:flex;align-items:center;justify-content:space-between;gap:10px}
+    .btn-row{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+    .empty{padding:36px 20px;text-align:center;color:var(--muted);background:#fff}
+
+    /* Home Overview & Tabs */
+    .home-wrap{padding:12px 14px}
+    .banner{margin:0 0 12px;padding:12px 14px;border-radius:10px;background:linear-gradient(100deg,#ef496a,#f47e50);color:#fff;font-weight:650;font-size:14px}
+    .cards-2{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+    .card{background:#fff;border-radius:10px;padding:14px;box-shadow:var(--card-shadow);border:1px solid #edf2f8}
+    .card strong{display:block;font-size:18px;margin-top:4px;font-weight:700}
+    .home-tabs{display:flex;gap:8px;margin:14px 0 10px}
+    .home-tabs button{flex:1;padding:9px 8px;font-size:14px;background:#fff;border:1px solid #d7e0ea}
+    .home-tabs button.active{background:#ffedf0;border-color:#e42a52;color:#b51638}
+
+    /* Search Box & Filter Strip */
+    .search-wrap{padding:10px 12px}
+    .search-row{display:flex;align-items:center;gap:10px}
+    .search-box{flex:1;min-width:0;display:flex;align-items:center;background:#fff;border:1px solid #dae4f0;border-radius:8px;height:44px;padding:0 8px 0 12px;box-shadow:0 1px 2px rgba(18,38,63,.04)}
+    .search-box svg{width:20px;height:20px;color:var(--blue);flex-shrink:0}
+    .search-box input{border:0;background:transparent;padding:8px 10px;font-size:14px;outline:none;min-width:0;flex:1}
+    .search-divider{width:1px;height:24px;background:#e1e8f0;margin:0 4px}
+    .filter-btn{border:0;background:transparent;padding:6px 8px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;color:var(--blue)}
+    .filter-btn svg{width:20px;height:20px}
+    .square-btn{width:44px;height:44px;padding:0;border:1px solid #dae4f0;border-radius:8px;background:#fff;display:inline-flex;align-items:center;justify-content:center;color:var(--blue);flex-shrink:0}
+    .square-btn svg{width:22px;height:22px}
+    .chips{display:flex;flex-wrap:wrap;gap:6px;padding:0 12px 10px}
+    .chip{padding:5px 12px;font-size:12px;border-radius:16px;border:1px solid #cfdceb;background:#fff;color:var(--muted);font-weight:600}
+    .chip.active{background:#e6f2fe;border-color:var(--blue);color:#0b66b8}
+
+    /* List Surfaces & Rows */
+    .surface{background:#fff;border-top:1px solid #e6edf5;border-bottom:1px solid #e6edf5}
+    .list-row{display:block;width:100%;border:0;border-bottom:1px solid #edf1f6;border-radius:0;text-align:left;padding:14px 16px;background:#fff}
+    .list-row:last-child{border-bottom:0}
+    .list-row:hover{background:#f8fbff}
+    .party-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+    .party-name{font-size:15px;font-weight:500;color:var(--ink);overflow-wrap:anywhere}
+    .party-date{font-size:12px;color:#7e8a99;margin-top:3px}
+    .party-amt{text-align:right;flex-shrink:0}
+    .party-amt b{display:block;font-size:15px;font-weight:600}
+    .party-amt small{display:block;font-size:11.5px;margin-top:2px;font-weight:500}
+
+    /* Items Tabs & IndiaMART Strip */
+    .subtabs{display:flex;background:#fff;border-bottom:1px solid #e7edf4;padding:0 4px}
+    .subtabs button{flex:1;border:0;border-radius:0;background:transparent;padding:12px 4px;font-size:12.5px;font-weight:700;color:#5e6a78;letter-spacing:.2px;border-bottom:2.5px solid transparent;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .subtabs button.active{color:#d62441;border-bottom-color:#d62441}
+    .indiamart-strip{display:flex;align-items:center;justify-content:space-between;width:100%;border:0;border-radius:0;background:#e8f3ff;padding:10px 14px;font-size:13px;font-weight:600;color:#1b2c42;text-align:left}
+    .im-brand{display:inline-flex;align-items:center;gap:4px;margin-left:5px;color:#273582;font-weight:800}
+    .im-badge{background:#d92228;color:#fff;border-radius:4px;padding:1px 4px;font-size:10px;font-weight:800}
+    .item-row-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+    .item-title{font-size:15px;font-weight:600;color:var(--ink);overflow-wrap:anywhere}
+    .item-code{font-weight:400;color:#7c8896;font-size:13.5px;margin-left:4px}
+    .item-cat{display:inline-block;margin-top:5px;background:#edf0f4;color:#627080;font-size:11px;font-weight:700;padding:3px 7px;border-radius:5px;letter-spacing:.2px}
+    .share-ico{border:0;background:transparent;padding:4px;border-radius:50%;color:#7c8896;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+    .share-ico:hover{background:#eef4fa;color:var(--blue)}
+    .item-stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:10px}
+    .item-stats small{display:block;font-size:11.5px;color:#7e8a98;margin-bottom:2px}
+    .item-stats span{font-size:14px;font-weight:600}
+
+    /* Floating Action Buttons & Home Dock */
+    .fab-center{position:fixed;bottom:calc(16px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);z-index:15;background:var(--red);color:#fff;border:0;border-radius:28px;padding:12px 22px;display:inline-flex;align-items:center;gap:8px;font-size:15px;font-weight:600;box-shadow:0 4px 14px rgba(237,28,61,.35);white-space:nowrap}
+    .fab-center svg{width:19px;height:19px}
+    #dock{position:fixed;bottom:0;left:50%;transform:translateX(-50%);width:min(100%,800px);display:flex;gap:10px;padding:10px 14px calc(10px + env(safe-area-inset-bottom));background:rgba(255,255,255,.96);border-top:1px solid #e7edf4;align-items:center;z-index:15}
+    #dock button{flex:1;padding:11px 6px}
+    #dock .dock-plus{flex:0 0 44px;height:44px;padding:0;border-radius:50%;color:var(--blue);border-color:#cfe0f2;font-size:22px;display:inline-flex;align-items:center;justify-content:center}
+
+    /* Navigation Drawer */
+    .drawer{position:fixed;inset:0 auto 0 0;margin:0;width:min(320px,84vw);height:100dvh;max-height:none;border-radius:0;padding:0;border:0;overflow-y:auto;background:#fff;box-shadow:4px 0 24px rgba(0,0,0,.22)}
+    .drawer::backdrop{background:rgba(0,0,0,.55)}
+    .drawer-head{background:var(--blue);color:#fff;padding:calc(18px + env(safe-area-inset-top)) 16px 18px;display:flex;align-items:center;gap:14px}
+    .shop-circle{width:56px;height:56px;border-radius:50%;background:#fff;display:flex;align-items:center;justify-content:center;position:relative;flex-shrink:0;color:var(--blue)}
+    .shop-circle svg{width:30px;height:30px}
+    .shop-dot{position:absolute;top:2px;right:-2px;width:16px;height:16px;border-radius:50%;background:var(--pink);border:2px solid #fff;font-size:9px;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700}
+    .drawer-co{min-width:0;flex:1}
+    .drawer-co b{display:block;font-size:15px;font-weight:700;letter-spacing:.3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .drawer-co small{display:block;color:#e4f2ff;font-size:12.5px;margin:2px 0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .drawer-co button{border:0;background:transparent;color:#fff;padding:2px 0;font-size:13px;font-weight:500;border-radius:0}
+    .drawer-list{padding:4px 0 calc(20px + env(safe-area-inset-bottom))}
+    .drawer-item{width:100%;display:flex;align-items:center;gap:16px;border:0;border-radius:0;background:#fff;padding:13px 18px;text-align:left;font-size:14.5px;font-weight:500;color:#273445}
+    .drawer-item:hover{background:#f4f8fc}
+    .drawer-item .d-ico{width:22px;height:22px;color:#73808e;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center}
+    .drawer-item .d-ico svg{width:20px;height:20px}
+    .drawer-item .d-main{flex:1;min-width:0}
+    .drawer-item .d-sub{display:block;font-size:11.5px;color:#818e9c;font-weight:400;margin-top:1px}
+    .drawer-item .d-chev{color:#7c8896;font-size:16px;display:inline-flex;align-items:center}
+    .drawer-plus{width:28px;height:28px;padding:0;border-radius:50%;border:1.5px solid #7c8896;color:#5a6775;background:transparent;display:inline-flex;align-items:center;justify-content:center;font-size:18px;line-height:1;flex-shrink:0}
+    .drawer-plus:hover{border-color:var(--red);color:var(--red);background:#fff5f7}
+    .drawer-sub{background:#f3f4f6;border-top:1px solid #e9ecef;border-bottom:1px solid #e9ecef}
+    .drawer-sub .drawer-item{background:transparent;padding:12px 18px 12px 24px;color:#5f6b78;font-size:14px}
+    .drawer-sub .drawer-item:hover{background:#eaedf0;color:#1f2c3d}
+    .drawer-sep{border:0;border-top:1px solid #e7edf4;margin:6px 0}
+    .sync-dot{width:8px;height:8px;border-radius:50%;background:var(--green);display:inline-block}
+    .ext-pill{font-size:10.5px;background:#edf2f7;color:#5d6c7d;padding:2px 7px;border-radius:10px;font-weight:600}
+
+    /* Business Dashboard */
+    .dash-wrap{padding:12px;display:flex;flex-direction:column;gap:12px}
+    .dash-banner{position:relative;overflow:hidden;background:#fff;border-radius:12px;padding:16px;box-shadow:var(--card-shadow);display:flex;align-items:center;justify-content:space-between;min-height:122px}
+    .dash-banner-text{max-width:62%;position:relative;z-index:2}
+    .dash-banner-text h3{margin:0 0 6px;font-size:15.5px;font-weight:700;color:var(--ink)}
+    .dash-banner-text p{margin:0 0 12px;font-size:13px;color:#536273;line-height:1.35}
+    .see-reports-btn{background:#eaf3fd;color:#1175d6;border:1px solid #d4e6fa;border-radius:20px;padding:7px 16px;font-size:13px;font-weight:600}
+    .dash-banner-art{position:absolute;right:-24px;top:-16px;bottom:-16px;width:44%;background:linear-gradient(135deg,#1978d8,#0b5cb5);border-radius:55% 0 0 55%;display:flex;align-items:center;justify-content:center;padding-right:18px}
+    .dash-card-head{display:flex;align-items:center;gap:8px;font-size:13px;color:#627080;font-weight:500}
+    .circle-badge{width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:13px;font-weight:700}
+    .circle-badge.get{background:#e2f6ef;color:var(--green)}
+    .circle-badge.give{background:#fde9ec;color:var(--pink)}
+    .chart-card{background:#fff;border-radius:12px;padding:16px;box-shadow:var(--card-shadow)}
+    .chart-card h3{margin:0 0 10px;font-size:15px;font-weight:600;color:var(--ink)}
+    .chart-center{text-align:center;margin:4px 0 10px}
+    .chart-center small{display:block;font-size:12.5px;color:var(--muted)}
+    .chart-center .sale-total{font-size:21px;font-weight:700;margin:3px 0 6px}
+    .trend-line{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:500;color:var(--muted)}
+    .trend-ico{width:18px;height:18px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700}
+    .trend-ico.up{background:#e2f6ef;color:var(--green)}
+    .trend-ico.down{background:#fde9ec;color:var(--pink)}
+    .chart-svg{width:100%;height:175px;display:block;overflow:visible}
+    .chart-legend{display:flex;justify-content:center;gap:18px;font-size:12px;color:var(--muted);margin-top:6px}
+    .leg-item{display:inline-flex;align-items:center;gap:6px}
+    .leg-solid{width:18px;height:2px;background:#2185e5;display:inline-block}
+    .leg-dash{width:18px;height:0;border-top:2px dashed #9bc5f2;display:inline-block}
+    .cb-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:12px 0 14px}
+    .cb-box{background:#f7f9fc;border-radius:8px;padding:12px}
+    .cb-box small{display:block;font-size:12.5px;color:#5c6b7b;margin-bottom:4px}
+    .cb-box b{font-size:15.5px;font-weight:700}
+
+    /* Reports Screen */
+    .reports-wrap{padding:12px;display:flex;flex-direction:column;gap:12px}
+    .tut-card{background:#fff;border-radius:10px;padding:14px 16px;box-shadow:var(--card-shadow)}
+    .tut-top{display:flex;align-items:center;gap:14px}
+    .tut-play{width:38px;height:38px;border-radius:8px;background:#fde9ec;color:#eb4c67;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+    .tut-text{font-size:13.5px;color:#2c3a4b;line-height:1.4}
+    .tut-actions{display:flex;justify-content:flex-end;align-items:center;gap:12px;margin-top:12px}
+    .tut-dismiss{border:0;background:transparent;color:#d65568;font-size:12.5px;font-weight:700;padding:6px 10px}
+    .tut-watch{border:0;background:#fde9ec;color:#d64f65;border-radius:20px;padding:8px 18px;font-size:12.5px;font-weight:700}
+    .rep-group{background:#fff;border-radius:10px;padding:8px 16px;box-shadow:var(--card-shadow)}
+    .rep-group h3{margin:8px 0 6px;font-size:16px;font-weight:700;color:var(--ink)}
+    .rep-row{width:100%;display:flex;align-items:center;gap:10px;border:0;border-radius:0;background:transparent;padding:12px 0;text-align:left;font-size:14.5px;font-weight:450;color:#233142}
+    .rep-row:hover{color:var(--blue)}
+    .crown{width:20px;height:20px;border-radius:50%;background:#a88bf8;color:#fff;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+    .crown svg{width:12px;height:12px}
+
+    /* Modals & Forms */
+    dialog#modal{width:min(480px,94vw);border:0;border-radius:16px;padding:20px;color:var(--ink);max-height:88dvh;overflow-y:auto}
+    dialog::backdrop{background:rgba(16,36,56,.48)}
+    h2{margin:0 0 14px;font-size:19px}
+    .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+    .login-card{margin:18px auto;max-width:420px;background:#fff;border-radius:12px;padding:20px;box-shadow:var(--card-shadow)}
+    .err{color:#b51638;background:#ffedf0;border:1px solid #f4b6c2;border-radius:8px;padding:10px 12px;margin:10px 0;font-size:13.5px}
+    .notice{background:#eaf2fa;border:1px solid #c9dff5;border-radius:10px;padding:12px 14px;margin:10px 0;font-size:13.5px}
+    .photo{max-height:120px;max-width:100%;border-radius:8px}
+    .tag-warn{display:inline-block;background:#fff4e5;color:#9a5b00;border:1px solid #f5d399;border-radius:6px;padding:2px 8px;font-size:11.5px;font-weight:600}
+    .report-table{width:100%;border-collapse:collapse;font-size:13.5px}
+    .report-table th,.report-table td{padding:10px 8px;border-bottom:1px solid #edf1f6;text-align:left;vertical-align:top}
+    .report-table th{color:var(--muted);font-weight:600;font-size:12px;background:#f8fafd}
+    .report-table td.num,.report-table th.num{text-align:right;white-space:nowrap}
+    footer{text-align:center;color:var(--muted);font-size:12.5px;padding:18px 16px}
+    video.cam-preview{width:100%;max-height:220px;border-radius:10px;background:#111;margin:8px 0}
+    @media(max-width:550px){
+      .cards-2{gap:8px}
+      .card{padding:12px}
+      .card strong{font-size:16px}
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner" id="topbarInner">
+      <span class="logo-pill">BM</span>
+      <span class="topbar-title upper">Bismillah Mobiles</span>
+    </div>
+  </header>
+  <main id="mainWrap">
+    <div id="panel"><div class="empty">Loading store…</div></div>
+    <footer id="footerNote">Connecting to Bismillah Mobiles server…</footer>
+  </main>
+  <div id="dock" style="display:none"></div>
+  <div id="fabHost"></div>
+  <dialog id="drawer" class="drawer"></dialog>
+  <dialog id="modal">
+    <form id="form">
+      <div id="fields"></div>
+      <div class="actions" id="modalActions">
+        <button type="button" onclick="modal.close()">Cancel</button>
+        <button class="red" id="modalSave">Save</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="app.js"></script>
+  <script src="reports.js"></script>
+  <script src="shop.js"></script>
+</body>
+</html>

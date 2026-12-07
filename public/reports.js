@@ -155,7 +155,7 @@ function renderDashboardView() {
     '<section class="dash-banner">' +
     '<div class="dash-banner-text">' +
     '<h3>Store Reports</h3>' +
-    '<p>View detailed sales, profit &amp; party reports and gain full control of your business!</p>' +
+    '<p>View sales, profit, cashflow, and party reports from your database records.</p>' +
     '<button type="button" class="see-reports-btn" data-act="Reports">See Reports</button>' +
     '</div>' +
     '<div class="dash-banner-art" aria-hidden="true">' +
@@ -276,9 +276,11 @@ function renderReportsView() {
 
   return (
     (reportSearchOpen
-      ? '<div class="search-wrap"><div class="search-box">' +
+      ? '<div class="search-wrap">' +
+        '<label class="search-field-label" for="repSearchInput">Search reports</label>' +
+        '<div class="search-box">' +
         ICONS.search +
-        '<input id="repSearchInput" type="search" placeholder="Search reports" value="' +
+        '<input id="repSearchInput" type="search" value="' +
         esc(reportSearch) +
         '"></div></div>'
       : '') +
@@ -572,7 +574,7 @@ function renderReportDetailView() {
           '">' +
           money(Math.abs(balance(p))) +
           '</b></div>'
-        : '<div class="empty">No parties added yet.</div>') +
+        : '<div class="empty">No parties yet.<div style="margin-top:12px">' + btn('Add party', 'New Party', 'primary') + '</div></div>') +
       '</div><div class="surface">' +
       entries(pEntries) +
       '</div>';
@@ -623,7 +625,7 @@ function renderReportDetailView() {
         ? '<table class="report-table"><thead><tr><th>Party</th><th class="num">Sales</th><th class="num">Profit</th></tr></thead><tbody>' +
           rowsHtml +
           '</tbody></table>'
-        : '<div class="empty">No parties found.</div>') +
+        : '<div class="empty">No parties yet.<div style="margin-top:12px">' + btn('Add party', 'New Party', 'primary') + '</div></div>') +
       '</div>';
   } else if (reportKey === 'all-parties-report') {
     const rowsHtml = state.parties
@@ -654,7 +656,7 @@ function renderReportDetailView() {
         ? '<table class="report-table"><thead><tr><th>Party</th><th class="num">Opening</th><th class="num">Balance</th></tr></thead><tbody>' +
           rowsHtml +
           '</tbody></table>'
-        : '<div class="empty">No parties found.</div>') +
+        : '<div class="empty">No parties yet.<div style="margin-top:12px">' + btn('Add party', 'New Party', 'primary') + '</div></div>') +
       '</div>';
   } else if (reportKey === 'party-by-items') {
     const map = new Map();
@@ -723,7 +725,7 @@ function renderReportDetailView() {
         ? '<table class="report-table"><thead><tr><th>Party</th><th class="num">Sales</th><th class="num">Purchases</th></tr></thead><tbody>' +
           rowsHtml +
           '</tbody></table>'
-        : '<div class="empty">No parties found.</div>') +
+        : '<div class="empty">No parties yet.<div style="margin-top:12px">' + btn('Add party', 'New Party', 'primary') + '</div></div>') +
       '</div>';
   }
 

@@ -31,6 +31,10 @@ export function createApp({ db, config }) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'same-origin');
+    if (req.path.startsWith('/api/') || req.path === '/' || req.path === '/index.html') {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+    }
     next();
   });
 
@@ -193,7 +197,17 @@ export function createApp({ db, config }) {
     }
   });
 
-  app.use(express.static(PUBLIC_DIR));
+  app.use(
+    express.static(PUBLIC_DIR, {
+      setHeaders(res, filePath) {
+        if (filePath.endsWith('.webmanifest')) {
+          res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+        } else if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        }
+      },
+    })
+  );
 
   app.use((err, _req, res, _next) => {
     if (err instanceof HttpError) {

@@ -62,17 +62,22 @@ const ICONS = {
   play: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
 };
 
-let state = {
-  shop: 'Bismillah Mobiles',
-  email: '',
-  phone: '',
-  reportsTutorialDismissed: false,
-  products: [],
-  log: [],
-  parties: [],
-  entries: [],
-  accounts: { Cash: 0, Bank: 0 },
-};
+function emptyStoreState() {
+  return {
+    shop: 'Bismillah Mobiles',
+    email: '',
+    phone: '',
+    reportsTutorialDismissed: false,
+    products: [],
+    log: [],
+    parties: [],
+    entries: [],
+    accounts: { Cash: 0, Bank: 0 },
+  };
+}
+
+let state = emptyStoreState();
+let dataState = { status: 'idle', error: '' };
 
 let screen = 'Parties';
 let backTarget = 'Parties';
@@ -120,13 +125,19 @@ function itemMatchesFilters(p) {
 function rows() {
   const found = state.products.filter(itemMatchesFilters);
   if (!found.length) {
-    return (
-      '<div class="empty">' +
-      (state.products.length
-        ? 'No matching items.'
-        : 'Your inventory is empty. Tap + Add Product to get started.') +
-      '</div>'
-    );
+    if (!state.products.length) {
+      const addAct = itemTab === 'SERVICE' ? 'New Service' : 'New Item';
+      const addLabel = itemTab === 'SERVICE' ? 'Add service' : 'Add item';
+      return (
+        '<div class="empty">No items yet.<div style="margin-top:12px">' +
+        '<button type="button" class="primary" data-act="' +
+        addAct +
+        '">' +
+        addLabel +
+        '</button></div></div>'
+      );
+    }
+    return '<div class="empty">No matching items.</div>';
   }
   return found
     .map((p) => {

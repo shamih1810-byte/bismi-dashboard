@@ -70,7 +70,7 @@ function lastPartyDate(p) {
   return p.date;
 }
 
-function entries(list) {
+function entries(list, emptyText = 'No transactions yet.', addAction = '', addLabel = '') {
   return (
     list
       .slice()
@@ -94,7 +94,13 @@ function entries(list) {
           ) +
           '</div></div>'
       )
-      .join('') || '<div class="empty">No transactions yet.</div>'
+      .join('') ||
+    '<div class="empty">' +
+      esc(emptyText) +
+      (addAction
+        ? '<div style="margin-top:12px">' + btn(addLabel || 'Add', addAction, 'primary') + '</div>'
+        : '') +
+      '</div>'
   );
 }
 
@@ -129,13 +135,14 @@ function getFilteredParties() {
 function allPartiesRowsHtml() {
   const list = getFilteredParties();
   if (!list.length) {
-    return (
-      '<div class="empty">' +
-      (state.parties.length
-        ? 'No matching parties.'
-        : 'Add your first customer or supplier with Add new party.') +
-      '</div>'
-    );
+    if (!state.parties.length) {
+      return (
+        '<div class="empty">No parties yet.<div style="margin-top:12px">' +
+        btn('Add party', 'New Party', 'primary') +
+        '</div></div>'
+      );
+    }
+    return '<div class="empty">No matching parties.</div>';
   }
   return list
     .map((p) => {
@@ -212,9 +219,7 @@ function renderDrawerContent() {
     '<b>' +
     esc(state.shop.toUpperCase()) +
     '</b>' +
-    '<small>' +
-    esc(state.email || 'Add email in Company settings') +
-    '</small>' +
+    (state.email ? '<small>' + esc(state.email) + '</small>' : '') +
     '<button type="button" data-act="company">Change Company ›</button>' +
     '</div></div>' +
     '<div class="drawer-list">' +
@@ -263,7 +268,7 @@ function renderDrawerContent() {
     dRow(ICONS.shop, 'My Online Store', 'My Online Store', { ext: true }) +
     '<hr class="drawer-sep">' +
     dRow(ICONS.sync, 'Sync & Share', 'Sync & Share', {
-      sub: state.phone || 'Synced across devices',
+      sub: state.phone || 'PostgreSQL sync',
       dot: true,
     }) +
     dRow(ICONS.settings, 'Settings', 'Settings') +
@@ -300,12 +305,12 @@ function renderLogin() {
     '<span class="logo-pill">BM</span><span class="topbar-title upper">Bismillah Mobiles</span>';
   dock.style.display = 'none';
   fabHost.innerHTML = '';
-  footerNote.textContent = 'Sign in to access your synced store inventory & accounts';
+  footerNote.textContent = 'Sign in to access Bismillah Mobiles';
 
   panel.innerHTML =
     '<div class="login-card">' +
     '<h2>Owner Sign In</h2>' +
-    '<p class="muted">Enter your Bismillah Mobiles owner credentials to sync inventory and accounts across phone and laptop.</p>' +
+    '<p class="muted">Sign in with your owner account to access Bismillah Mobiles.</p>' +
     (loginError ? '<div class="err">' + esc(loginError) + '</div>' : '') +
     '<form id="loginForm">' +
     input('Username', 'username', '', 'autocomplete="username" required') +
@@ -423,6 +428,34 @@ function render() {
     return;
   }
 
+  if (dataState.status === 'loading' || dataState.status === 'idle') {
+    document.body.classList.add('pale');
+    setHeader('menu', state.shop, '', true);
+    dock.style.display = 'none';
+    fabHost.innerHTML = '';
+    footerNote.textContent = 'Loading database records…';
+    panel.innerHTML = '<div class="empty">Loading store records…</div>';
+    return;
+  }
+
+  if (dataState.status === 'error') {
+    document.body.classList.add('pale');
+    setHeader('menu', state.shop, '', true);
+    dock.style.display = 'none';
+    fabHost.innerHTML = '';
+    footerNote.textContent = 'Connection error';
+    panel.innerHTML =
+      '<div class="card" style="margin:12px">' +
+      '<h2>Could not load store data</h2>' +
+      '<p class="err">' +
+      esc(dataState.error || 'Failed to reach the server.') +
+      '</p>' +
+      '<div class="btn-row">' +
+      btn('Retry', 'sync', 'primary') +
+      '</div></div>';
+    return;
+  }
+
   normalize();
   const isHome = homeTab(screen);
   const paleScreens = [
@@ -490,9 +523,11 @@ function render() {
     if (screen === 'Parties') {
       panel.innerHTML =
         homeOverview +
-        '<div class="search-wrap" style="padding-top:0"><div class="search-row"><div class="search-box">' +
+        '<div class="search-wrap" style="padding-top:0">' +
+        '<label class="search-field-label" for="homePartySearch">Search parties by name or phone</label>' +
+        '<div class="search-row"><div class="search-box">' +
         ICONS.search +
-        '<input id="homePartySearch" type="search" placeholder="Search Parties" value="' +
+        '<input id="homePartySearch" type="search" value="' +
         esc(filter) +
         '"></div>' +
         btn('+ New Party', 'New Party', 'primary') +
@@ -512,7 +547,7 @@ function render() {
     panel.innerHTML =
       homeOverview +
       '<div class="surface">' +
-      entries(state.entries) +
+      entries(state.entries, 'No transactions yet.', 'quick', 'Add transaction') +
       (state.log.some((t) => !t.entry)
         ? '<div class="pad" style="font-weight:700">Stock adjustments</div>' + ledgerLegacy()
         : '') +
@@ -536,9 +571,10 @@ function render() {
     };
     panel.innerHTML =
       '<div class="search-wrap">' +
+      '<label class="search-field-label" for="partySearchInput">Search parties by name or phone</label>' +
       '<div class="search-box">' +
       ICONS.search +
-      '<input id="partySearchInput" type="search" placeholder="Search Parties" aria-label="Search Parties" value="' +
+      '<input id="partySearchInput" type="search" aria-label="Search Parties" value="' +
       esc(filter) +
       '">' +
       '<span class="search-divider"></span>' +
@@ -653,10 +689,12 @@ function render() {
     panel.innerHTML =
       tabsHtml +
       imStrip +
-      '<div class="search-wrap"><div class="search-row">' +
+      '<div class="search-wrap">' +
+      '<label class="search-field-label" for="searchBox">Search items by name, description, category, or code</label>' +
+      '<div class="search-row">' +
       '<div class="search-box">' +
       ICONS.search +
-      '<input id="searchBox" type="search" placeholder="Search Items by Name or Code" aria-label="Search Items by Name or Code" value="' +
+      '<input id="searchBox" type="search" aria-label="Search Items by Name, Description, Category, or Code" value="' +
       esc(query) +
       '"></div>' +
       '<button type="button" class="square-btn" data-act="barcodeScan" aria-label="Scan or enter barcode">' +
@@ -809,7 +847,12 @@ function render() {
     setHeader('back', screen, btn('＋ Add', 'Add ' + screen, 'plain'));
     panel.innerHTML =
       '<div class="surface" style="margin-top:10px">' +
-      entries(state.entries.filter((e) => e.type === screen)) +
+      entries(
+        state.entries.filter((e) => e.type === screen),
+        'No ' + screen.toLowerCase() + ' records yet.',
+        'Add ' + screen,
+        'Add ' + screen
+      ) +
       '</div>';
     return;
   }
@@ -1064,7 +1107,7 @@ function openBarcodeModal() {
       (canScan
         ? '<div class="btn-row"><button type="button" class="primary" id="startCamScan">Scan with Camera</button></div><video id="camPreview" class="cam-preview" hidden playsinline></video>'
         : '') +
-      input('Barcode / Item code', 'barcode', query, 'id="manualBarcodeInput" placeholder="Type or scan barcode" autofocus') +
+      input('Barcode / Item code', 'barcode', query, 'id="manualBarcodeInput" autofocus') +
       '<div id="barcodeMatches" class="surface" style="margin-top:8px"></div>',
     async (d) => {
       query = String(d.barcode || '').trim();
@@ -1319,12 +1362,18 @@ async function act(a) {
   if (a === 'logout') {
     await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
     authState = { checked: true, authenticated: false, username: '' };
+    state = emptyStoreState();
+    dataState = { status: 'idle', error: '' };
     loginError = '';
     render();
     return;
   }
   if (a === 'sync') {
-    await refreshState();
+    dataState = { status: 'loading', error: '' };
+    render();
+    try {
+      await refreshState();
+    } catch {}
     render();
     return;
   }
@@ -1370,8 +1419,8 @@ async function act(a) {
     return openForm(
       'Company settings',
       input('Company name', 'shop', state.shop, 'required') +
-        input('Company email', 'email', state.email, 'type="email" placeholder="Optional"') +
-        input('Company phone', 'phone', state.phone, 'type="tel" placeholder="Optional"'),
+        input('Company email (optional)', 'email', state.email, 'type="email"') +
+        input('Company phone (optional)', 'phone', state.phone, 'type="tel"'),
       async (d) => {
         if (!d.shop.trim()) throw Error('Enter the company name.');
         const res = await api('/api/settings', {
@@ -1639,18 +1688,28 @@ document.addEventListener('click', (e) => {
 
 window.onAuthExpired = () => {
   authState = { checked: true, authenticated: false, username: '' };
+  state = emptyStoreState();
+  dataState = { status: 'idle', error: '' };
   render();
 };
 
 async function refreshState() {
   if (!authState.authenticated) return;
-  const next = await api('/api/state');
-  if (next) state = next;
+  try {
+    const next = await api('/api/state');
+    if (next) state = next;
+    dataState = { status: 'ready', error: '' };
+  } catch (err) {
+    dataState = { status: 'error', error: err.message || 'Could not load store data.' };
+    throw err;
+  }
 }
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && authState.authenticated && !modal.open) {
-    refreshState().then(render).catch(() => {});
+    refreshState()
+      .then(render)
+      .catch(() => render());
   }
 });
 
@@ -1660,14 +1719,27 @@ async function boot() {
     const me = await api('/api/auth/me');
     if (me && me.authenticated) {
       authState = { checked: true, authenticated: true, username: me.username };
-      await refreshState();
+      dataState = { status: 'loading', error: '' };
+      render();
+      await refreshState().catch(() => {});
     } else {
       authState = { checked: true, authenticated: false, username: '' };
+      state = emptyStoreState();
+      dataState = { status: 'idle', error: '' };
     }
-  } catch {
+  } catch (err) {
     authState = { checked: true, authenticated: false, username: '' };
+    state = emptyStoreState();
+    dataState = { status: 'idle', error: '' };
+    loginError = err.message || 'Could not connect to server.';
   }
   render();
+}
+
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof window.addEventListener === 'function') {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  });
 }
 
 boot();

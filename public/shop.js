@@ -39,7 +39,7 @@ const balance = (p) => p.open + sum(state.entries.filter((e) => e.party === p.id
 const total = (t) => sum(state.entries.filter((e) => e.type === t), (e) => e.amount);
 
 function homeTab(s) {
-  return ['Parties', 'Transactions'].includes(s);
+  return ['Parties', 'Transactions', 'homeItems'].includes(s);
 }
 
 function page(s) {
@@ -64,44 +64,106 @@ function page(s) {
 function lastPartyDate(p) {
   const list = state.entries.filter((e) => e.party === p.id);
   if (list.length) {
-    const latest = list.reduce((best, cur) => (cur.date > best ? cur.date : best), list[0].date);
-    return latest;
+    return list.reduce((best, cur) => (cur.date > best ? cur.date : best), list[0].date);
   }
   return p.date;
 }
 
+function txBadgeClass(type) {
+  const map = {
+    Sale: 'tx-sale',
+    'Sale Order': 'tx-sale-order',
+    'Credit Note': 'tx-credit-note',
+    Purchase: 'tx-purchase',
+    'Purchase Order': 'tx-purchase-order',
+    'Debit Note': 'tx-debit-note',
+    Expense: 'tx-expense',
+    'Take Payment': 'tx-take-payment',
+    'Pay Party': 'tx-pay-party',
+  };
+  return map[type] || 'tx-pay-party';
+}
+
 function entries(list, emptyText = 'No transactions yet.', addAction = '', addLabel = '') {
-  return (
-    list
-      .slice()
-      .reverse()
-      .map(
-        (e) =>
-          '<div class="list-row"><div class="line"><strong>' +
-          esc(e.type) +
-          '</strong><b>' +
-          money(e.amount) +
-          '</b></div><div class="party-date">' +
-          esc(
-            [
-              shortDate(e.date),
-              state.parties.find((p) => p.id === e.party)?.name,
-              e.note,
-              e.channel,
-            ]
-              .filter(Boolean)
-              .join(' · ')
-          ) +
-          '</div></div>'
-      )
-      .join('') ||
-    '<div class="empty">' +
-      esc(emptyText) +
-      (addAction
+  const filtered = list
+    .filter((e) => !txFilterTypes.length || txFilterTypes.includes(e.type))
+    .filter((e) => matchesTxQuery(e, txQuery));
+
+  if (!filtered.length) {
+    const msg = list.length ? 'No matching transactions.' : emptyText;
+    return (
+      '<div class="empty">' +
+      esc(msg) +
+      (!list.length && addAction
         ? '<div style="margin-top:12px">' + btn(addLabel || 'Add', addAction, 'primary') + '</div>'
         : '') +
       '</div>'
-  );
+    );
+  }
+
+  return filtered
+    .slice()
+    .reverse()
+    .map((e) => {
+      const partyName = state.parties.find((p) => p.id === e.party)?.name || 'Walk-in / Cash';
+      const inv = e.invoiceNo || e.id.slice(0, 8).toUpperCase();
+      const balDue = Number(e.balanceDue ?? (e.channel === 'Credit' ? e.amount : 0));
+      return (
+        '<div class="tx-row">' +
+        '<div class="tx-top">' +
+        '<div style="min-width:0">' +
+        '<div class="party-name">' +
+        esc(partyName) +
+        '</div>' +
+        '<div class="tx-meta">' +
+        '<span class="tx-badge ' +
+        txBadgeClass(e.type) +
+        '">' +
+        esc(e.type) +
+        '</span>' +
+        '<span>#' +
+        esc(inv) +
+        '</span>' +
+        '<span>' +
+        esc(shortDate(e.date)) +
+        '</span>' +
+        '</div>' +
+        (e.note ? '<div class="party-sub">' + esc(e.note) + '</div>' : '') +
+        '</div>' +
+        '<div class="party-amt">' +
+        '<b>' +
+        money(e.amount) +
+        '</b>' +
+        '<small class="' +
+        (balDue > 0 ? 'danger' : 'muted') +
+        '">' +
+        (balDue > 0 ? 'Bal: ' + money(balDue) : esc(e.paymentType || e.channel || 'Paid')) +
+        '</small>' +
+        '</div></div>' +
+        '<div class="tx-bottom">' +
+        '<small class="muted">' +
+        esc(e.paymentType || e.channel || '') +
+        '</small>' +
+        '<div class="tx-actions">' +
+        '<button type="button" class="mini-ico" data-print-tx="' +
+        esc(e.id) +
+        '" aria-label="Print">' +
+        ICONS.print +
+        '</button>' +
+        '<button type="button" class="mini-ico" data-share-tx="' +
+        esc(e.id) +
+        '" aria-label="Share">' +
+        ICONS.share +
+        '</button>' +
+        '<button type="button" class="mini-ico" data-menu-tx="' +
+        esc(e.id) +
+        '" aria-label="Transaction menu">' +
+        ICONS.dots +
+        '</button>' +
+        '</div></div></div>'
+      );
+    })
+    .join('');
 }
 
 function title(t, action, label) {
@@ -116,11 +178,26 @@ function balanceText(n) {
   return n > 0 ? 'You’ll Get' : n < 0 ? 'You’ll Give' : 'Settled';
 }
 
+function getAvailablePartyGroups() {
+  const set = new Set(['General']);
+  for (const p of state.parties) {
+    if (p.group && p.group.trim()) set.add(p.group.trim());
+  }
+  return [...set];
+}
+
 function getFilteredParties() {
   let list = state.parties.filter((p) => matchesPartyQuery(p, filter));
-  if (partyFilter === 'get') list = list.filter((p) => balance(p) > 0);
-  else if (partyFilter === 'give') list = list.filter((p) => balance(p) < 0);
-  else if (partyFilter === 'settled') list = list.filter((p) => balance(p) === 0);
+  if (partyFilter.receivable && !partyFilter.payable) {
+    list = list.filter((p) => balance(p) > 0);
+  } else if (partyFilter.payable && !partyFilter.receivable) {
+    list = list.filter((p) => balance(p) < 0);
+  } else if (partyFilter.receivable && partyFilter.payable) {
+    list = list.filter((p) => balance(p) !== 0);
+  }
+  if (partyFilter.groups && partyFilter.groups.length) {
+    list = list.filter((p) => partyFilter.groups.includes(p.group || 'General'));
+  }
 
   if (partySort === 'name') {
     list = list.slice().sort((a, b) => a.name.localeCompare(b.name));
@@ -147,16 +224,24 @@ function allPartiesRowsHtml() {
   return list
     .map((p) => {
       const bal = balance(p);
-      const cls = bal > 0 ? 'green' : bal < 0 ? 'pink' : '';
+      const cls = bal > 0 ? 'green' : bal < 0 ? 'danger' : '';
       const sub = bal > 0 ? 'You’ll Get' : bal < 0 ? 'You’ll Give' : '';
       return (
         '<button type="button" class="list-row" data-party="' +
         esc(p.id) +
         '"><div class="party-row">' +
-        '<div><div class="party-name">' +
+        '<div style="min-width:0">' +
+        '<div class="party-name">' +
         esc(p.name) +
-        '</div><div class="party-date">' +
+        '</div>' +
+        '<div class="party-sub">' +
+        (p.phone ? '<span>' + esc(p.phone) + '</span>' : '') +
+        '<span>' +
         esc(shortDate(lastPartyDate(p))) +
+        '</span>' +
+        '<span class="group-pill">' +
+        esc(p.group || 'General') +
+        '</span>' +
         '</div></div>' +
         '<div class="party-amt"><b class="' +
         cls +
@@ -170,8 +255,208 @@ function allPartiesRowsHtml() {
     .join('');
 }
 
-function partyList() {
-  return allPartiesRowsHtml();
+function openPartyFilterSheet() {
+  const groups = getAvailablePartyGroups();
+  openSheet(
+    'Filter Parties',
+    '<label class="sheet-opt"><span>Receivable (You’ll Get)</span><input type="checkbox" id="pfRecv"' +
+      (partyFilter.receivable ? ' checked' : '') +
+      '></label>' +
+      '<label class="sheet-opt"><span>Payable (You’ll Give)</span><input type="checkbox" id="pfPay"' +
+      (partyFilter.payable ? ' checked' : '') +
+      '></label>' +
+      '<div style="margin:12px 0 6px;font-size:13px;font-weight:700;color:var(--muted)">Party Groups</div>' +
+      groups
+        .map(
+          (g) =>
+            '<label class="sheet-opt"><span>' +
+            esc(g) +
+            '</span><input type="checkbox" class="pf-group" value="' +
+            esc(g) +
+            '"' +
+            (partyFilter.groups.includes(g) ? ' checked' : '') +
+            '></label>'
+        )
+        .join('') +
+      '<div class="sheet-actions">' +
+      '<button type="button" id="pfClearBtn">Clear</button>' +
+      '<button type="button" class="primary" id="pfApplyBtn">Apply</button>' +
+      '</div>',
+    () => {
+      document.getElementById('pfClearBtn').onclick = () => {
+        partyFilter = { receivable: false, payable: false, groups: [] };
+        closeSheet();
+        render();
+      };
+      document.getElementById('pfApplyBtn').onclick = () => {
+        const selectedGroups = [...document.querySelectorAll('.pf-group:checked')].map((el) => el.value);
+        partyFilter = {
+          receivable: document.getElementById('pfRecv').checked,
+          payable: document.getElementById('pfPay').checked,
+          groups: selectedGroups,
+        };
+        closeSheet();
+        render();
+      };
+    }
+  );
+}
+
+function openTxFilterSheet() {
+  const types = [
+    'Sale',
+    'Sale Order',
+    'Credit Note',
+    'Purchase',
+    'Purchase Order',
+    'Debit Note',
+    'Expense',
+    'Take Payment',
+    'Pay Party',
+  ];
+  openSheet(
+    'Filter Transactions',
+    types
+      .map(
+        (t) =>
+          '<label class="sheet-opt"><span>' +
+          esc(t) +
+          '</span><input type="checkbox" class="tf-type" value="' +
+          esc(t) +
+          '"' +
+          (txFilterTypes.includes(t) ? ' checked' : '') +
+          '></label>'
+      )
+      .join('') +
+      '<div class="sheet-actions">' +
+      '<button type="button" id="tfClearBtn">Clear</button>' +
+      '<button type="button" class="primary" id="tfApplyBtn">Apply</button>' +
+      '</div>',
+    () => {
+      document.getElementById('tfClearBtn').onclick = () => {
+        txFilterTypes = [];
+        closeSheet();
+        render();
+      };
+      document.getElementById('tfApplyBtn').onclick = () => {
+        txFilterTypes = [...document.querySelectorAll('.tf-type:checked')].map((el) => el.value);
+        closeSheet();
+        render();
+      };
+    }
+  );
+}
+
+function openItemFilterSheet() {
+  openSheet(
+    'Filter Items',
+    '<div style="margin-bottom:6px;font-size:13px;font-weight:700;color:var(--muted)">Stock Status</div>' +
+      [
+        ['all', 'All items'],
+        ['pos', 'Positive stock (> 0)'],
+        ['zero', 'Zero stock (0)'],
+        ['neg', 'Negative stock (< 0)'],
+      ]
+        .map(
+          ([v, lbl]) =>
+            '<label class="sheet-opt"><span>' +
+            esc(lbl) +
+            '</span><input type="radio" name="ifStock" value="' +
+            v +
+            '"' +
+            (itemStockFilter === v ? ' checked' : '') +
+            '></label>'
+        )
+        .join('') +
+      '<div class="sheet-actions">' +
+      '<button type="button" id="ifClearBtn">Clear</button>' +
+      '<button type="button" class="primary" id="ifApplyBtn">Apply</button>' +
+      '</div>',
+    () => {
+      document.getElementById('ifClearBtn').onclick = () => {
+        itemStockFilter = 'all';
+        itemCategoryFilter = '';
+        closeSheet();
+        render();
+      };
+      document.getElementById('ifApplyBtn').onclick = () => {
+        const picked = document.querySelector('input[name="ifStock"]:checked');
+        itemStockFilter = picked ? picked.value : 'all';
+        closeSheet();
+        render();
+      };
+    }
+  );
+}
+
+function openTxMenuSheet(entry) {
+  const isOrder = entry.type === 'Sale Order' || entry.type === 'Purchase Order';
+  const isBill = ['Sale', 'Sale Order', 'Credit Note', 'Purchase', 'Purchase Order', 'Debit Note'].includes(
+    entry.type
+  );
+  openSheet(
+    entry.type + ' #' + (entry.invoiceNo || entry.id.slice(0, 8).toUpperCase()),
+    '<button type="button" class="list-row" id="txMenuEdit">Edit transaction</button>' +
+      (isOrder
+        ? '<button type="button" class="list-row" id="txMenuConvert">' +
+          (entry.type === 'Sale Order' ? 'Convert to Sale' : 'Convert to Purchase') +
+          '</button>'
+        : '') +
+      '<button type="button" class="list-row" id="txMenuPrint">Print invoice / receipt</button>' +
+      '<button type="button" class="list-row" id="txMenuShare">Share receipt</button>' +
+      '<button type="button" class="list-row danger" id="txMenuDelete">Delete transaction</button>',
+    () => {
+      document.getElementById('txMenuEdit').onclick = () => {
+        closeSheet();
+        if (isBill) {
+          startSaleOrPurchasePage(entry.type, entry);
+        } else {
+          editSimpleTransaction(entry);
+        }
+      };
+      const conv = document.getElementById('txMenuConvert');
+      if (conv) {
+        conv.onclick = () => {
+          closeSheet();
+          const targetType = entry.type === 'Sale Order' ? 'Sale' : 'Purchase';
+          const converted = {
+            ...entry,
+            id: null,
+            type: targetType,
+            invoiceNo: '',
+            date: today(),
+          };
+          draftBill = newBillDraft(targetType, converted);
+          draftBill.editId = null;
+          draftBill.invoiceNo = nextBillNumber(targetType);
+          go(targetType === 'Purchase' ? 'purchaseForm' : 'saleForm');
+        };
+      }
+      document.getElementById('txMenuPrint').onclick = () => {
+        closeSheet();
+        printTransaction(entry);
+      };
+      document.getElementById('txMenuShare').onclick = () => {
+        closeSheet();
+        shareTransaction(entry);
+      };
+      document.getElementById('txMenuDelete').onclick = async () => {
+        closeSheet();
+        if (!confirm('Delete this ' + entry.type + ' and reverse its stock and balance changes?')) {
+          return;
+        }
+        try {
+          const res = await api('/api/transactions/' + encodeURIComponent(entry.id), {
+            method: 'DELETE',
+          });
+          if (res && res.state) state = res.state;
+          render();
+        } catch (err) {
+          alert(err.message || 'Could not delete transaction.');
+        }
+      };
+    }
+  );
 }
 
 function getLocalBrowserBackup() {
@@ -204,9 +489,6 @@ function renderDrawerContent() {
     '</span>' +
     (opts.ext ? '<span class="ext-pill">External</span>' : '') +
     (opts.dot ? '<span class="sync-dot" title="Synced with PostgreSQL"></span>' : '') +
-    (opts.plus
-      ? '<span class="drawer-plus" data-act="' + esc(opts.plus) + '" role="button" tabindex="0" aria-label="Add ' + esc(label) + '">＋</span>'
-      : '') +
     (opts.chev ? '<span class="d-chev">' + opts.chev + '</span>' : '') +
     '</button>';
 
@@ -214,7 +496,7 @@ function renderDrawerContent() {
     '<div class="drawer-head">' +
     '<div class="shop-circle">' +
     ICONS.shop +
-    '<span class="shop-dot">!</span></div>' +
+    '</div>' +
     '<div class="drawer-co">' +
     '<b>' +
     esc(state.shop.toUpperCase()) +
@@ -239,6 +521,8 @@ function renderDrawerContent() {
       ? '<div class="drawer-sub">' +
         dRow(ICONS.sale, 'Sale Invoices', 'Sale') +
         dRow(ICONS.plusCircle, 'Add Sale', 'Add Sale') +
+        dRow(ICONS.plusCircle, 'Sale Order', 'Add Sale Order') +
+        dRow(ICONS.plusCircle, 'Credit Note', 'Add Credit Note') +
         dRow(ICONS.rupeeCircle, 'Take Payment', 'Take Payment') +
         '</div>'
       : '') +
@@ -247,6 +531,8 @@ function renderDrawerContent() {
       ? '<div class="drawer-sub">' +
         dRow(ICONS.purchase, 'Purchase Bills', 'Purchase') +
         dRow(ICONS.plusCircle, 'Add Purchase', 'Add Purchase') +
+        dRow(ICONS.plusCircle, 'Purchase Order', 'Add Purchase Order') +
+        dRow(ICONS.plusCircle, 'Debit Note', 'Add Debit Note') +
         dRow(ICONS.rupeeCircle, 'Pay Party', 'Pay Party') +
         '</div>'
       : '') +
@@ -273,7 +559,7 @@ function renderDrawerContent() {
     }) +
     dRow(ICONS.settings, 'Settings', 'Settings') +
     dRow(ICONS.backup, 'Backup/Restore', 'toggleDrawer:Backup/Restore', {
-      sub: 'PostgreSQL active · Manual JSON backup',
+      sub: 'PostgreSQL active · JSON backup',
       chev: chev('Backup/Restore'),
     }) +
     (drawerExpanded['Backup/Restore']
@@ -331,8 +617,11 @@ function renderLogin() {
         body: JSON.stringify({ username: fd.username, password: fd.password }),
       });
       authState = { checked: true, authenticated: true, username: res.username };
-      await refreshState();
-      page('Parties');
+      dataState = { status: 'loading', error: '' };
+      render();
+      await refreshState().catch(() => {});
+      screen = 'Parties';
+      render();
     } catch (err) {
       loginError = err.message || 'Sign in failed.';
       render();
@@ -377,7 +666,7 @@ function renderCategoriesTab() {
           esc(c.name === 'Uncategorized' ? '' : c.name) +
           '"><div class="line"><div><strong>' +
           esc(c.name) +
-          '</strong><div class="party-date">' +
+          '</strong><div class="party-sub">' +
           c.count +
           ' item(s)</div></div><b>' +
           money(c.value) +
@@ -459,8 +748,6 @@ function render() {
   normalize();
   const isHome = homeTab(screen);
   const paleScreens = [
-    'Parties',
-    'Transactions',
     'All Parties',
     'Business Dashboard',
     'Reports',
@@ -470,13 +757,16 @@ function render() {
     'Purchase',
     'Expense',
     'party',
+    'saleForm',
+    'purchaseForm',
+    'addLineItem',
   ];
   document.body.classList.toggle('pale', paleScreens.includes(screen));
   fabHost.innerHTML = '';
   dock.style.display = isHome ? 'flex' : 'none';
   if (isHome) {
     dock.innerHTML =
-      btn('Take Payment', 'Take Payment', 'primary') +
+      btn('Add Purchase', 'Add Purchase', 'primary') +
       '<button type="button" class="dock-plus" data-act="quick" aria-label="Quick add">＋</button>' +
       btn('Add Sale', 'Add Sale', 'red');
   }
@@ -485,6 +775,19 @@ function render() {
   const localBackup = getLocalBrowserBackup();
   const emptyStore =
     !state.products.length && !state.parties.length && !state.entries.length;
+
+  if (screen === 'saleForm') {
+    renderSalePurchasePage(false);
+    return;
+  }
+  if (screen === 'purchaseForm') {
+    renderSalePurchasePage(true);
+    return;
+  }
+  if (screen === 'addLineItem') {
+    renderAddLineItemPage();
+    return;
+  }
 
   if (isHome) {
     setHeader(
@@ -495,41 +798,57 @@ function render() {
         '</button>',
       true
     );
+
+    const youGet = sum(state.parties, (p) => Math.max(0, balance(p)));
+    const youGive = sum(state.parties, (p) => Math.max(0, -balance(p)));
+    const totalSales = total('Sale');
+    const totalPurchases = total('Purchase');
+
     const homeTabsHtml =
       '<div class="home-tabs">' +
-      btn('Parties', 'All Parties', '') +
+      btn('Parties', 'Parties', screen === 'Parties' ? 'active' : '') +
       btn('Transactions', 'Transactions', screen === 'Transactions' ? 'active' : '') +
-      btn('Items', 'Items', '') +
+      btn('Items', 'homeItems', screen === 'homeItems' ? 'active' : '') +
       '</div>';
 
     const homeOverview =
       '<div class="home-wrap">' +
-      '<div class="banner">Store overview</div>' +
       (emptyStore && localBackup
         ? '<div class="notice"><div class="line"><span>Found existing records saved in this browser.</span>' +
           btn('Import now', 'importLocal', 'primary') +
           '</div></div>'
         : '') +
-      '<div class="cards-2">' +
-      '<div class="card" data-act="PartiesGet" role="button" tabindex="0"><small class="muted">↓ You’ll Get</small><strong class="green">' +
-      money(sum(state.parties, (p) => Math.max(0, balance(p)))) +
+      '<div class="h-cards">' +
+      '<div class="h-card" data-act="PartiesGet" role="button" tabindex="0"><small>You’ll Get</small><strong class="green">' +
+      money(youGet) +
       '</strong></div>' +
-      '<div class="card" data-act="PartiesGive" role="button" tabindex="0"><small class="muted">↑ You’ll Give</small><strong class="pink">' +
-      money(sum(state.parties, (p) => Math.max(0, -balance(p)))) +
-      '</strong></div></div>' +
+      '<div class="h-card" data-act="PartiesGive" role="button" tabindex="0"><small>You’ll Give</small><strong class="danger">' +
+      money(youGive) +
+      '</strong></div>' +
+      '<div class="h-card" data-act="Sale" role="button" tabindex="0"><small>Total Sales</small><strong>' +
+      money(totalSales) +
+      '</strong></div>' +
+      '<div class="h-card" data-act="Purchase" role="button" tabindex="0"><small>Total Purchases</small><strong>' +
+      money(totalPurchases) +
+      '</strong></div>' +
+      '</div>' +
       homeTabsHtml +
       '</div>';
 
     if (screen === 'Parties') {
       panel.innerHTML =
         homeOverview +
-        '<div class="search-wrap" style="padding-top:0">' +
+        '<div class="search-wrap">' +
         '<label class="search-field-label" for="homePartySearch">Search parties by name or phone</label>' +
         '<div class="search-row"><div class="search-box">' +
         ICONS.search +
         '<input id="homePartySearch" type="search" value="' +
         esc(filter) +
-        '"></div>' +
+        '">' +
+        '<span class="search-divider"></span>' +
+        '<button type="button" class="filter-btn" data-act="openPartyFilter" aria-label="Filter parties">' +
+        ICONS.filter +
+        '</button></div>' +
         btn('+ New Party', 'New Party', 'primary') +
         '</div></div>' +
         '<div class="surface" id="partyRows">' +
@@ -544,14 +863,82 @@ function render() {
       return;
     }
 
+    if (screen === 'Transactions') {
+      panel.innerHTML =
+        homeOverview +
+        '<div class="search-wrap">' +
+        '<label class="search-field-label" for="txSearchInput">Search transactions by party, invoice #, or type</label>' +
+        '<div class="search-row"><div class="search-box">' +
+        ICONS.search +
+        '<input id="txSearchInput" type="search" value="' +
+        esc(txQuery) +
+        '">' +
+        '<span class="search-divider"></span>' +
+        '<button type="button" class="filter-btn" data-act="openTxFilter" aria-label="Filter transactions">' +
+        ICONS.filter +
+        '</button></div></div></div>' +
+        (txFilterTypes.length
+          ? '<div class="chips">' +
+            txFilterTypes
+              .map(
+                (t) =>
+                  '<button type="button" class="chip active" data-remove-tx-filter="' +
+                  esc(t) +
+                  '">' +
+                  esc(t) +
+                  ' ×</button>'
+              )
+              .join('') +
+            '</div>'
+          : '') +
+        '<div class="surface" id="txRows">' +
+        entries(state.entries, 'No transactions yet.', 'quick', 'Add transaction') +
+        '</div>';
+      const inp = document.getElementById('txSearchInput');
+      inp.oninput = (e) => {
+        txQuery = e.target.value;
+        document.getElementById('txRows').innerHTML = entries(
+          state.entries,
+          'No transactions yet.',
+          'quick',
+          'Add transaction'
+        );
+      };
+      inp.onsearch = inp.oninput;
+      return;
+    }
+
+    // homeItems tab
     panel.innerHTML =
       homeOverview +
-      '<div class="surface">' +
-      entries(state.entries, 'No transactions yet.', 'quick', 'Add transaction') +
-      (state.log.some((t) => !t.entry)
-        ? '<div class="pad" style="font-weight:700">Stock adjustments</div>' + ledgerLegacy()
-        : '') +
+      '<div class="search-wrap">' +
+      '<label class="search-field-label" for="homeItemSearch">Search items by name, code, barcode, or category</label>' +
+      '<div class="search-row">' +
+      '<div class="search-box">' +
+      ICONS.search +
+      '<input id="homeItemSearch" type="search" value="' +
+      esc(query) +
+      '"></div>' +
+      '<button type="button" class="square-btn" data-act="barcodeScan" aria-label="Barcode scanner">' +
+      ICONS.barcode +
+      '</button>' +
+      '<button type="button" class="square-btn" data-act="itemFilterModal" aria-label="Filter items">' +
+      ICONS.filter +
+      '</button>' +
+      btn('+ New Item', 'New Item', 'primary') +
+      '<button type="button" class="icon-btn" data-act="itemOverflow" aria-label="More options">' +
+      ICONS.dots +
+      '</button>' +
+      '</div></div>' +
+      '<div class="surface" id="list">' +
+      rows() +
       '</div>';
+    const inp = document.getElementById('homeItemSearch');
+    inp.oninput = (e) => {
+      query = e.target.value;
+      document.getElementById('list').innerHTML = rows();
+    };
+    inp.onsearch = inp.oninput;
     return;
   }
 
@@ -563,12 +950,16 @@ function render() {
         ICONS.dots +
         '</button>'
     );
-    const filterLabelMap = {
-      all: 'All',
-      get: "You'll Get",
-      give: "You'll Give",
-      settled: 'Settled (₹ 0.00)',
-    };
+    const activeFilterChips =
+      partyFilter.receivable || partyFilter.payable || partyFilter.groups.length
+        ? '<div class="chips">' +
+          (partyFilter.receivable ? '<span class="chip active">Receivable</span>' : '') +
+          (partyFilter.payable ? '<span class="chip active">Payable</span>' : '') +
+          partyFilter.groups.map((g) => '<span class="chip active">' + esc(g) + '</span>').join('') +
+          '<button type="button" class="chip" data-act="clearPartyFilters">Clear ×</button>' +
+          '</div>'
+        : '';
+
     panel.innerHTML =
       '<div class="search-wrap">' +
       '<label class="search-field-label" for="partySearchInput">Search parties by name or phone</label>' +
@@ -578,25 +969,10 @@ function render() {
       esc(filter) +
       '">' +
       '<span class="search-divider"></span>' +
-      '<button type="button" class="filter-btn" data-act="togglePartyFilter" aria-label="Filter parties">' +
+      '<button type="button" class="filter-btn" data-act="openPartyFilter" aria-label="Filter parties">' +
       ICONS.filter +
       '</button></div></div>' +
-      (partyFilterOpen || partyFilter !== 'all'
-        ? '<div class="chips">' +
-          ['all', 'get', 'give', 'settled']
-            .map(
-              (f) =>
-                '<button type="button" class="chip' +
-                (partyFilter === f ? ' active' : '') +
-                '" data-party-filter="' +
-                f +
-                '">' +
-                esc(filterLabelMap[f]) +
-                '</button>'
-            )
-            .join('') +
-          '</div>'
-        : '') +
+      activeFilterChips +
       '<div class="surface" id="partyRows">' +
       allPartiesRowsHtml() +
       '</div>';
@@ -604,7 +980,7 @@ function render() {
     fabHost.innerHTML =
       '<button type="button" class="fab-center" data-act="New Party">' +
       ICONS.userPlus +
-      '<span>Add new party</span></button>';
+      '<span>New Party</span></button>';
 
     const inp = document.getElementById('partySearchInput');
     inp.oninput = (e) => {
@@ -619,7 +995,7 @@ function render() {
     setHeader(
       'back',
       'Items',
-      '<button type="button" class="icon-btn" data-act="Settings" aria-label="Item settings">' +
+      '<button type="button" class="icon-btn" data-act="billingSettings" aria-label="Item settings">' +
         ICONS.settings +
         '</button>' +
         '<button type="button" class="icon-btn" data-act="itemFilterModal" aria-label="Filter items">' +
@@ -646,36 +1022,30 @@ function render() {
         .join('') +
       '</div>';
 
-    const imStrip =
-      '<button type="button" class="indiamart-strip" data-act="ext:IndiaMART">' +
-      '<span>Search Products &amp; Sellers Online on <span class="im-brand"><span class="im-badge">M</span>indiamart</span></span>' +
-      ICONS.chevRight +
-      '</button>';
-
     if (itemTab === 'CATEGORIES') {
-      panel.innerHTML = tabsHtml + imStrip + renderCategoriesTab();
+      panel.innerHTML = tabsHtml + renderCategoriesTab();
       fabHost.innerHTML =
         '<button type="button" class="fab-center" data-act="New Item">' +
         ICONS.plusCircle +
-        '<span>Add Product</span></button>';
+        '<span>New Item</span></button>';
       return;
     }
 
     if (itemTab === 'UNIT') {
-      panel.innerHTML = tabsHtml + imStrip + renderUnitsTab();
+      panel.innerHTML = tabsHtml + renderUnitsTab();
       fabHost.innerHTML =
         '<button type="button" class="fab-center" data-act="New Item">' +
         ICONS.plusCircle +
-        '<span>Add Product</span></button>';
+        '<span>New Item</span></button>';
       return;
     }
 
     const activeFilterChips =
       itemStockFilter !== 'all' || itemCategoryFilter
-        ? '<div class="chips" style="padding-top:8px">' +
+        ? '<div class="chips">' +
           (itemStockFilter !== 'all'
             ? '<button type="button" class="chip active" data-clear-item-filter="stock">Stock: ' +
-              (itemStockFilter === 'in' ? 'In Stock' : 'Out of Stock') +
+              esc(itemStockFilter) +
               ' ×</button>'
             : '') +
           (itemCategoryFilter
@@ -688,16 +1058,15 @@ function render() {
 
     panel.innerHTML =
       tabsHtml +
-      imStrip +
       '<div class="search-wrap">' +
-      '<label class="search-field-label" for="searchBox">Search items by name, description, category, or code</label>' +
+      '<label class="search-field-label" for="searchBox">Search items by name, code, barcode, or category</label>' +
       '<div class="search-row">' +
       '<div class="search-box">' +
       ICONS.search +
-      '<input id="searchBox" type="search" aria-label="Search Items by Name, Description, Category, or Code" value="' +
+      '<input id="searchBox" type="search" value="' +
       esc(query) +
       '"></div>' +
-      '<button type="button" class="square-btn" data-act="barcodeScan" aria-label="Scan or enter barcode">' +
+      '<button type="button" class="square-btn" data-act="barcodeScan" aria-label="Barcode scanner">' +
       ICONS.barcode +
       '</button>' +
       '</div></div>' +
@@ -712,7 +1081,7 @@ function render() {
       '">' +
       ICONS.plusCircle +
       '<span>' +
-      (itemTab === 'SERVICE' ? 'Add Service' : 'Add Product') +
+      (itemTab === 'SERVICE' ? 'Add Service' : 'New Item') +
       '</span></button>';
 
     const sb = document.getElementById('searchBox');
@@ -771,7 +1140,16 @@ function render() {
       page('Items');
       return;
     }
-    setHeader('back', p.name, btn('Edit', 'Edit item', 'plain'));
+    setHeader(
+      'back',
+      p.name,
+      '<button type="button" class="icon-btn" data-act="exportItem" aria-label="Export to Excel">' +
+        ICONS.excel +
+        '</button>' +
+        '<button type="button" class="icon-btn" data-act="Edit item" aria-label="Edit item">' +
+        ICONS.edit +
+        '</button>'
+    );
     const photoHtml =
       typeof p.photo === 'string' && /^data:image\/(jpeg|png|webp|gif);base64,/.test(p.photo)
         ? '<p><img class="photo" src="' + esc(p.photo) + '" alt="' + esc(p.name) + '"></p>'
@@ -782,35 +1160,39 @@ function render() {
       p.hsn && 'HSN/SAC ' + p.hsn,
       p.batch && 'Batch ' + p.batch,
       p.serial && 'Serial ' + p.serial,
+      p.mrp && 'MRP ' + money(p.mrp),
+      p.quality && 'Quality ' + p.quality,
       p.basis,
     ]
       .filter(Boolean)
       .join(' · ');
 
     panel.innerHTML =
-      '<div class="pad card" style="margin:12px">' +
+      '<div class="card" style="margin:12px">' +
       '<h2 style="margin-bottom:4px">' +
       esc(p.name) +
       '</h2>' +
       (p.desc ? '<p class="muted" style="margin:4px 0 12px">' + esc(p.desc) + '</p>' : '') +
-      '<div class="item-stats">' +
+      '<div class="item-stats-compact">' +
       stat('Sale Price', money(p.sale)) +
       stat('Purchase Price', money(p.cost)) +
-      stat('In Stock', '<span class="' + (p.qty > 0 ? 'green' : 'pink') + '">' + qtyFmt(p.qty) + '</span>') +
+      stat('Available Stock', '<span class="' + stockColorClass(p.qty) + '">' + qtyFmt(p.qty) + '</span>') +
       stat('Stock Value', money(p.cost * p.qty)) +
       stat('Item Code', esc(p.code || '—')) +
       stat('Category', esc(p.category || '—')) +
       '</div>' +
       photoHtml +
       (metaText ? '<p class="muted" style="margin-top:10px">' + esc(metaText) + '</p>' : '') +
-      '<div class="btn-row">' +
-      btn('Export item', 'exportItem') +
-      btn('Adjust Stock', 'stock', 'primary') +
-      '</div></div>' +
-      '<div class="pad" style="padding-bottom:6px;font-weight:700">Stock transactions</div>' +
+      '</div>' +
+      '<div class="pad" style="padding-bottom:6px;font-weight:700">Stock Transactions</div>' +
       '<div class="surface">' +
       ledger(p.id) +
       '</div>';
+
+    fabHost.innerHTML =
+      '<button type="button" class="fab-center blue-fab" data-act="stock">' +
+      ICONS.plusCircle +
+      '<span>Adjust Stock</span></button>';
     return;
   }
 
@@ -822,10 +1204,15 @@ function render() {
     }
     setHeader('back', p.name, btn('Edit', 'editParty', 'plain'));
     const bal = balance(p);
-    const cls = bal > 0 ? 'green' : bal < 0 ? 'pink' : '';
+    const cls = bal > 0 ? 'green' : bal < 0 ? 'danger' : '';
     panel.innerHTML =
       '<div class="card" style="margin:12px">' +
-      (p.phone ? '<div class="muted" style="margin-bottom:6px">Phone · ' + esc(p.phone) + '</div>' : '') +
+      '<div class="party-sub" style="margin-bottom:8px">' +
+      (p.phone ? '<span>Phone · ' + esc(p.phone) + '</span>' : '') +
+      '<span class="group-pill">' +
+      esc(p.group || 'General') +
+      '</span>' +
+      '</div>' +
       '<div class="line"><span>' +
       balanceText(bal) +
       '</span><b class="' +
@@ -836,9 +1223,11 @@ function render() {
       '<div class="btn-row" style="margin-bottom:0">' +
       btn('Take Payment', 'Take Payment', 'primary') +
       btn('Pay Party', 'Pay Party') +
+      btn('Add Sale', 'Add Sale', 'red') +
+      btn('Add Purchase', 'Add Purchase', 'primary') +
       '</div></div>' +
       '<div class="surface">' +
-      entries(state.entries.filter((e) => e.party === p.id)) +
+      entries(state.entries.filter((e) => e.party === p.id), 'No transactions for this party yet.') +
       '</div>';
     return;
   }
@@ -846,7 +1235,7 @@ function render() {
   if (['Sale', 'Purchase', 'Expense'].includes(screen)) {
     setHeader('back', screen, btn('＋ Add', 'Add ' + screen, 'plain'));
     panel.innerHTML =
-      '<div class="surface" style="margin-top:10px">' +
+      '<div class="surface">' +
       entries(
         state.entries.filter((e) => e.type === screen),
         'No ' + screen.toLowerCase() + ' records yet.',
@@ -863,12 +1252,12 @@ function render() {
       '<div class="card" style="margin:12px">' +
       '<div class="cb-grid" style="margin-top:0">' +
       '<div class="cb-box"><small>Bank Balance</small><b class="' +
-      ((state.accounts?.Bank ?? 0) >= 0 ? 'green' : 'pink') +
+      ((state.accounts?.Bank ?? 0) >= 0 ? 'green' : 'danger') +
       '">' +
       money(state.accounts?.Bank ?? 0) +
       '</b></div>' +
       '<div class="cb-box"><small>Cash In-Hand</small><b class="' +
-      ((state.accounts?.Cash ?? 0) >= 0 ? 'green' : 'pink') +
+      ((state.accounts?.Cash ?? 0) >= 0 ? 'green' : 'danger') +
       '">' +
       money(state.accounts?.Cash ?? 0) +
       '</b></div></div>' +
@@ -877,7 +1266,7 @@ function render() {
       btn('Pay Party', 'Pay Party') +
       '</div></div>' +
       '<div class="surface">' +
-      entries(state.entries.filter((e) => e.cash)) +
+      entries(state.entries.filter((e) => e.cash), 'No cash or bank entries yet.') +
       '</div>';
     return;
   }
@@ -888,7 +1277,7 @@ function render() {
       '<div class="pad"><div class="notice"><b>External Integration Notice</b><br>Publishing a live online storefront requires connecting an external e-commerce integration. Below is your local store catalogue ready for CSV export.</div>' +
       '<div class="btn-row">' +
       btn('Share catalogue CSV', 'catalog', 'primary') +
-      (!state.products.length ? btn('Add first item', 'New Item') : '') +
+      (!state.products.length ? btn('Add item', 'New Item') : '') +
       '</div></div>' +
       '<div class="surface">' +
       (state.products
@@ -900,7 +1289,7 @@ function render() {
             money(p.sale) +
             '</b></div>'
         )
-        .join('') || '<div class="empty">No items in catalogue yet.</div>') +
+        .join('') || '<div class="empty">No items yet.</div>') +
       '</div>';
     return;
   }
@@ -924,6 +1313,7 @@ function render() {
       '</b></div>' +
       '<div class="btn-row">' +
       btn('Company settings', 'company', 'primary') +
+      btn('Item & Billing fields', 'billingSettings') +
       btn('Backup / Restore', 'Backup/Restore') +
       btn('Sign out', 'logout') +
       '</div></div>';
@@ -947,7 +1337,7 @@ function render() {
   if (screen === 'Plans & Pricing') {
     setHeader('back', 'Plans & Pricing');
     panel.innerHTML =
-      '<div class="card" style="margin:12px"><p style="margin:0">Your Bismillah Mobiles Store app runs on your own Node.js + PostgreSQL instance with no subscription fees.</p></div>';
+      '<div class="card" style="margin:12px"><p style="margin:0">Your Bismillah Mobiles Store app runs on your own Node.js + PostgreSQL instance.</p></div>';
     return;
   }
 
@@ -958,29 +1348,16 @@ function render() {
     '</div>';
 }
 
-function ledgerLegacy() {
-  return state.log
-    .filter((t) => !t.entry)
-    .slice()
-    .reverse()
-    .map(
-      (t) =>
-        '<div class="list-row">' +
-        esc(t.type) +
-        ' · ' +
-        esc(t.name) +
-        ' · ' +
-        esc(t.change) +
-        '</div>'
-    )
-    .join('');
-}
-
-function partyForm(p) {
+function partyForm(p, onCreated = null) {
+  const existingGroups = getAvailablePartyGroups();
   openForm(
     p ? 'Edit party' : 'New party',
     input('Party name', 'name', p?.name, 'required') +
       input('Phone number', 'phone', p?.phone, 'type="tel"') +
+      input('Party group', 'group', p?.group || 'General', 'list="partyGroupDatalist"') +
+      '<datalist id="partyGroupDatalist">' +
+      existingGroups.map((g) => '<option value="' + esc(g) + '">').join('') +
+      '</datalist>' +
       input(
         'Opening balance (₹)',
         'amount',
@@ -1010,25 +1387,60 @@ function partyForm(p) {
         body: JSON.stringify({
           name: d.name.trim(),
           phone: d.phone.trim(),
+          group: (d.group || 'General').trim() || 'General',
           open,
           date: p?.date || today(),
         }),
       });
       if (res && res.state) state = res.state;
+      if (onCreated && res?.party) onCreated(res.party);
     }
   );
 }
 
-function transaction(type) {
-  const trade = ['Sale', 'Purchase'].includes(type);
+function editSimpleTransaction(existing) {
+  const type = existing.type;
   const expense = type === 'Expense';
-  const payment = !expense && !trade;
+  const partyOptions = state.parties.map((p) => [p.id, p.name]);
+  openForm(
+    'Edit ' + type,
+    (expense ? '' : opt('Party', 'party', partyOptions)) +
+      input('Amount (₹)', 'amount', existing.amount, nums) +
+      opt('Account', 'channel', [
+        ['Cash', 'Cash'],
+        ['Bank', 'Bank'],
+      ]) +
+      input(expense ? 'Expense category or description' : 'Note', 'note', existing.note, expense ? 'required' : '') +
+      input('Date', 'date', existing.date, 'type="date" required'),
+    async (d) => {
+      const res = await api('/api/transactions/' + encodeURIComponent(existing.id), {
+        method: 'PUT',
+        body: JSON.stringify({
+          type,
+          party: d.party || '',
+          amount: Number(d.amount),
+          channel: d.channel,
+          note: d.note || '',
+          date: d.date,
+        }),
+      });
+      if (res && res.state) state = res.state;
+    }
+  );
+  if (!expense && form.elements.party) form.elements.party.value = existing.party;
+  if (form.elements.channel) {
+    form.elements.channel.value = existing.channel === 'Bank' ? 'Bank' : 'Cash';
+  }
+}
 
-  if (trade && !state.products.length) {
-    alert('Add an item before recording a ' + type.toLowerCase() + '.');
-    edit();
+function transaction(type) {
+  if (['Sale', 'Sale Order', 'Credit Note', 'Purchase', 'Purchase Order', 'Debit Note'].includes(type)) {
+    startSaleOrPurchasePage(type);
     return;
   }
+
+  const expense = type === 'Expense';
+  const payment = !expense;
   if (payment && !state.parties.length) {
     alert('Add the customer or supplier first.');
     partyForm();
@@ -1036,84 +1448,68 @@ function transaction(type) {
   }
 
   const partyOptions = state.parties.map((p) => [p.id, p.name]);
+  const idemKey = crypto.randomUUID();
   openForm(
     type,
-    (expense ? '' : opt('Party', 'party', payment ? partyOptions : [['', 'Walk-in / cash'], ...partyOptions])) +
-      (trade
-        ? opt(
-            'Item',
-            'item',
-            state.products.map((p) => [p.id, p.name])
-          ) +
-          input('Quantity', 'qty', 1, 'type="number" step="1" min="1" required') +
-          input(
-            'Unit price (₹)',
-            'rate',
-            type === 'Sale' ? state.products[0].sale : state.products[0].cost,
-            'type="number" step="0.01" min="0" required'
-          )
-        : input('Amount (₹)', 'amount', '', nums)) +
+    (expense ? '' : opt('Party', 'party', partyOptions)) +
+      input('Amount (₹)', 'amount', '', nums) +
       opt('Account', 'channel', [
         ['Cash', 'Cash'],
         ['Bank', 'Bank'],
-        ...(trade ? [['Credit', 'On credit']] : []),
       ]) +
       input(expense ? 'Expense category or description' : 'Note', 'note', '', expense ? 'required' : '') +
       input('Date', 'date', today(), 'type="date" required'),
     async (d) => {
-      if (d.channel === 'Credit' && !d.party) {
-        throw Error('Select a party for a credit transaction.');
-      }
-      const payload = {
-        type,
-        party: d.party || '',
-        channel: d.channel,
-        note: d.note || '',
-        date: d.date,
-      };
-      if (trade) {
-        payload.item = d.item;
-        payload.qty = Number(d.qty);
-        payload.rate = Number(d.rate);
-      } else {
-        payload.amount = Number(d.amount);
-      }
       const res = await api('/api/transactions', {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          type,
+          party: d.party || '',
+          amount: Number(d.amount),
+          channel: d.channel,
+          note: d.note || '',
+          date: d.date,
+          idempotencyKey: idemKey,
+        }),
       });
       if (res && res.state) state = res.state;
     }
   );
-
-  if (trade && form.elements.item) {
-    form.elements.item.onchange = (e) => {
-      const p = state.products.find((x) => x.id === e.target.value);
-      if (p) form.elements.rate.value = type === 'Sale' ? p.sale : p.cost;
-    };
-  }
   if (screen === 'party' && form.elements.party) {
     form.elements.party.value = partyId;
   }
 }
 
-function openBarcodeModal() {
-  const canScan = typeof window !== 'undefined' && 'BarcodeDetector' in window && navigator.mediaDevices?.getUserMedia;
+function openBarcodeModal(onPickProduct = null) {
+  const canScan =
+    typeof window !== 'undefined' &&
+    'BarcodeDetector' in window &&
+    navigator.mediaDevices?.getUserMedia;
+
   openForm(
-    'Barcode Lookup',
-    '<p class="muted" style="margin-top:0">Enter a barcode / item code below' +
-      (canScan ? ' or scan with your device camera.' : ' (camera scanning is unavailable in this browser).') +
+    'Barcode Scanner & Lookup',
+    '<p class="muted" style="margin-top:0">Enter a barcode or item code below' +
+      (canScan ? ' or scan with your camera.' : ' (camera scanning is unavailable in this browser).') +
       '</p>' +
       (canScan
         ? '<div class="btn-row"><button type="button" class="primary" id="startCamScan">Scan with Camera</button></div><video id="camPreview" class="cam-preview" hidden playsinline></video>'
         : '') +
-      input('Barcode / Item code', 'barcode', query, 'id="manualBarcodeInput" autofocus') +
+      input('Barcode / Item code', 'barcode', onPickProduct ? '' : query, 'id="manualBarcodeInput" autofocus') +
       '<div id="barcodeMatches" class="surface" style="margin-top:8px"></div>',
     async (d) => {
-      query = String(d.barcode || '').trim();
+      const codeVal = String(d.barcode || '').trim();
+      if (onPickProduct) {
+        const hit =
+          state.products.find((p) => String(p.code || '').toLowerCase() === codeVal.toLowerCase()) ||
+          state.products.find((p) => matchesItemQuery(p, codeVal));
+        if (!hit) throw Error('No matching item found for that barcode.');
+        onPickProduct(hit);
+        return;
+      }
+      query = codeVal;
       itemTab = 'PRODUCT';
     },
-    { saveLabel: 'Apply Search' }
+    { saveLabel: onPickProduct ? 'Select Item' : 'Apply Search', btnClass: 'primary' }
   );
 
   const manualInput = document.getElementById('manualBarcodeInput');
@@ -1121,7 +1517,8 @@ function openBarcodeModal() {
   const renderMatches = () => {
     const q = manualInput.value.trim().toLowerCase();
     if (!q) {
-      matchBox.innerHTML = '<div class="muted" style="padding:10px">Type a code to preview matching items.</div>';
+      matchBox.innerHTML =
+        '<div class="muted" style="padding:10px">Type a barcode or code to see matching items.</div>';
       return;
     }
     const hits = state.products.filter((p) => matchesItemQuery(p, q)).slice(0, 5);
@@ -1129,15 +1526,30 @@ function openBarcodeModal() {
       hits
         .map(
           (p) =>
-            '<div class="list-row line"><span><b>' +
+            '<button type="button" class="list-row line" data-bar-pick="' +
+            esc(p.id) +
+            '"><span><b>' +
             esc(p.name) +
             '</b><br><small class="muted">' +
             esc(p.code || 'No code') +
             '</small></span><span>' +
             money(p.sale) +
-            '</span></div>'
+            '</span></button>'
         )
         .join('') || '<div class="muted" style="padding:10px">No matching items found.</div>';
+
+    document.querySelectorAll('[data-bar-pick]').forEach((b) => {
+      b.onclick = () => {
+        const hit = state.products.find((x) => x.id === b.dataset.barPick);
+        modal.close();
+        if (onPickProduct && hit) {
+          onPickProduct(hit);
+        } else if (hit) {
+          selected = hit.id;
+          go('detail');
+        }
+      };
+    });
   };
   manualInput.oninput = renderMatches;
   renderMatches();
@@ -1176,7 +1588,7 @@ function openBarcodeModal() {
         };
         requestAnimationFrame(tick);
       } catch {
-        alert('Camera scanning could not start. Please enter the barcode manually above.');
+        alert('Camera scanning could not start. Enter the barcode manually above.');
       }
     };
   }
@@ -1245,15 +1657,11 @@ async function act(a) {
 
   if (a.startsWith('ext:')) {
     const serviceName = a.slice(4);
-    const isIm = serviceName === 'IndiaMART';
     openForm(
       serviceName + ' · External Integration',
       '<div class="notice"><b>External Integration Required</b><br>' +
         esc(serviceName) +
-        ' is a third-party external service and is not included inside this local store database.</div>' +
-        (isIm
-          ? '<p><a href="https://www.indiamart.com/" target="_blank" rel="noopener noreferrer">Open IndiaMART in a new tab ↗</a></p>'
-          : ''),
+        ' is a third-party external service and is not included inside this local store database.</div>',
       null,
       { infoOnly: true }
     );
@@ -1262,38 +1670,57 @@ async function act(a) {
 
   if (a === 'menu') return menu();
   if (a === 'goBack') {
+    if (screen === 'addLineItem') {
+      const isP = draftBill && ['Purchase', 'Purchase Order', 'Debit Note'].includes(draftBill.type);
+      go(isP ? 'purchaseForm' : 'saleForm');
+      return;
+    }
+    if (screen === 'saleForm' || screen === 'purchaseForm') {
+      const dest =
+        draftBill?.returnScreen && !['saleForm', 'purchaseForm', 'addLineItem'].includes(draftBill.returnScreen)
+          ? draftBill.returnScreen
+          : 'Parties';
+      draftBill = null;
+      go(dest);
+      return;
+    }
     if (screen === 'reportDetail') {
       go('Reports');
       return;
     }
     if (screen === 'detail') {
-      go('items');
+      go(backTarget === 'homeItems' ? 'homeItems' : 'items');
       return;
     }
     if (screen === 'party') {
-      go('All Parties');
+      go(backTarget === 'All Parties' ? 'All Parties' : 'Parties');
       return;
     }
     go(backTarget && homeTab(backTarget) ? backTarget : 'Parties');
     return;
   }
+  if (a === 'Parties' || a === 'Transactions' || a === 'homeItems') {
+    backTarget = a;
+    go(a);
+    return;
+  }
   if (a === 'PartiesGet') {
-    partyFilter = 'get';
-    partyFilterOpen = true;
+    partyFilter = { receivable: true, payable: false, groups: [] };
     page('All Parties');
     return;
   }
   if (a === 'PartiesGive') {
-    partyFilter = 'give';
-    partyFilterOpen = true;
+    partyFilter = { receivable: false, payable: true, groups: [] };
     page('All Parties');
     return;
   }
-  if (a === 'togglePartyFilter') {
-    partyFilterOpen = !partyFilterOpen;
+  if (a === 'openPartyFilter') return openPartyFilterSheet();
+  if (a === 'clearPartyFilters') {
+    partyFilter = { receivable: false, payable: false, groups: [] };
     render();
     return;
   }
+  if (a === 'openTxFilter') return openTxFilterSheet();
   if (a === 'partyOverflow') {
     openForm(
       'Party List Options',
@@ -1301,44 +1728,48 @@ async function act(a) {
         ['recent', 'Last transaction date'],
         ['name', 'Party name (A–Z)'],
         ['balance', 'Highest balance'],
-      ].map(([v, l]) => [v, l])),
+      ]),
       async (d) => {
         partySort = d.sort;
       },
-      { saveLabel: 'Apply' }
+      { saveLabel: 'Apply', btnClass: 'primary' }
     );
     if (form.elements.sort) form.elements.sort.value = partySort;
     return;
   }
-  if (a === 'itemFilterModal') {
-    openForm(
-      'Filter Items',
-      opt('Stock availability', 'stock', [
-        ['all', 'All items'],
-        ['in', 'In stock (> 0)'],
-        ['out', 'Out of stock (0)'],
-      ]),
-      async (d) => {
-        itemStockFilter = d.stock;
-      },
-      { saveLabel: 'Apply' }
-    );
-    if (form.elements.stock) form.elements.stock.value = itemStockFilter;
-    return;
-  }
+  if (a === 'itemFilterModal') return openItemFilterSheet();
   if (a === 'itemOverflow') {
-    openForm(
+    openSheet(
       'Items Options',
-      '<div class="btn-row">' +
-        btn('Export Catalogue CSV', 'catalog', 'primary') +
-        btn('Add Product', 'New Item') +
-        btn('Add Service', 'New Service') +
-        '</div>',
-      null,
-      { infoOnly: true }
+      '<button type="button" class="list-row" id="ioExcel">Export Items to Excel (.csv)</button>' +
+        '<button type="button" class="list-row" id="ioAddProd">Add Product</button>' +
+        '<button type="button" class="list-row" id="ioAddServ">Add Service</button>' +
+        '<button type="button" class="list-row" id="ioFields">Custom &amp; Optional Field Settings</button>',
+      () => {
+        document.getElementById('ioExcel').onclick = () => {
+          closeSheet();
+          exportExcelCsv('store-items.csv', [
+            ['Item', 'Code', 'Category', 'Sale Price', 'Purchase Price', 'Stock', 'Unit'],
+            ...state.products.map((p) => [p.name, p.code, p.category, p.sale, p.cost, p.qty, p.unit]),
+          ]);
+        };
+        document.getElementById('ioAddProd').onclick = () => {
+          closeSheet();
+          edit(null, 'Product');
+        };
+        document.getElementById('ioAddServ').onclick = () => {
+          closeSheet();
+          edit(null, 'Service');
+        };
+        document.getElementById('ioFields').onclick = () => {
+          closeSheet();
+          openFieldConfigModal();
+        };
+      }
     );
     return;
   }
+  if (a === 'billingSettings') return openFieldConfigModal();
   if (a === 'barcodeScan') return openBarcodeModal();
   if (a === 'toggleReportSearch') {
     reportSearchOpen = !reportSearchOpen;
@@ -1378,14 +1809,36 @@ async function act(a) {
     return;
   }
   if (a === 'quick') {
-    drawer.innerHTML =
-      '<div class="drawer-head"><div class="drawer-co"><b>Add transaction</b><small>Choose an action</small></div></div>' +
-      '<div class="drawer-list">' +
-      ['New Item', 'New Party', 'Add Sale', 'Add Purchase', 'Add Expense', 'Take Payment', 'Pay Party']
-        .map((s) => '<button type="button" class="drawer-item" data-act="' + esc(s) + '">' + esc(s) + '</button>')
-        .join('') +
-      '</div>';
-    drawer.showModal();
+    openSheet(
+      'Quick Add',
+      [
+        ['Add Sale', 'Sale (Invoice)'],
+        ['Add Purchase', 'Purchase (Bill)'],
+        ['Add Sale Order', 'Sale Order'],
+        ['Add Purchase Order', 'Purchase Order'],
+        ['Add Credit Note', 'Credit Note'],
+        ['Add Debit Note', 'Debit Note'],
+        ['Add Expense', 'Expense'],
+        ['Take Payment', 'Take Payment'],
+        ['Pay Party', 'Pay Party'],
+        ['New Party', 'New Party'],
+        ['New Item', 'New Item'],
+      ]
+        .map(
+          ([action, label]) =>
+            '<button type="button" class="list-row" data-q-act="' + esc(action) + '">' + esc(label) + '</button>'
+        )
+        .join(''),
+      () => {
+        document.querySelectorAll('[data-q-act]').forEach((b) => {
+          b.onclick = () => {
+            const target = b.dataset.qAct;
+            closeSheet();
+            act(target);
+          };
+        });
+      }
+    );
     return;
   }
   if (a === 'New Item') return edit(null, 'Product');
@@ -1395,19 +1848,21 @@ async function act(a) {
   if (a === 'exportItem') {
     const p = product();
     if (!p) return;
-    return download(
-      'item.csv',
-      csv([
-        ['Item', 'Barcode', 'Sale price', 'Purchase price', 'Stock'],
-        [p.name, p.code, p.sale, p.cost, p.qty],
-        [],
-        ['Transaction', 'Date', 'Quantity'],
-        ...state.log
-          .filter((t) => t.id === p.id)
-          .map((t) => [t.type, new Date(t.date).toLocaleDateString(), t.change]),
-      ]),
-      'text/csv'
-    );
+    return exportExcelCsv(`item-${p.name.replace(/[^a-z0-9]+/gi, '-')}.csv`, [
+      ['Item', 'Code', 'Category', 'Sale Price', 'Purchase Price', 'Available Stock', 'Stock Value'],
+      [p.name, p.code, p.category, p.sale, p.cost, p.qty, p.qty * p.cost],
+      [],
+      ['Transaction Type', 'Date', 'Quantity', 'Total Amount', 'Reason'],
+      ...state.log
+        .filter((t) => t.id === p.id)
+        .map((t) => [
+          t.type,
+          shortDate(t.date),
+          t.change,
+          t.totalAmount ?? Math.abs(t.change) * p.cost,
+          t.reason || '',
+        ]),
+    ]);
   }
   if (a === 'New Party' || a === 'editParty') {
     return partyForm(a === 'editParty' ? state.parties.find((p) => p.id === partyId) : null);
@@ -1476,31 +1931,25 @@ async function act(a) {
     return;
   }
   if (a === 'export') {
-    return download(
-      'transactions.csv',
-      csv([
-        ['Date', 'Type', 'Party', 'Description', 'Amount', 'Account'],
-        ...state.entries.map((e) => [
-          e.date,
-          e.type,
-          state.parties.find((p) => p.id === e.party)?.name,
-          e.note,
-          e.amount,
-          e.channel,
-        ]),
+    return exportExcelCsv('transactions.csv', [
+      ['Date', 'Invoice #', 'Type', 'Party', 'Description', 'Amount', 'Balance Due', 'Account'],
+      ...state.entries.map((e) => [
+        e.date,
+        e.invoiceNo || '',
+        e.type,
+        state.parties.find((p) => p.id === e.party)?.name || 'Walk-in / Cash',
+        e.note,
+        e.amount,
+        e.balanceDue ?? 0,
+        e.paymentType || e.channel,
       ]),
-      'text/csv'
-    );
+    ]);
   }
   if (a === 'catalog') {
-    return download(
-      'store-catalogue.csv',
-      csv([
-        ['Item', 'Category', 'Sale price (INR)', 'In stock'],
-        ...state.products.map((p) => [p.name, p.category, p.sale, p.qty]),
-      ]),
-      'text/csv'
-    );
+    return exportExcelCsv('store-catalogue.csv', [
+      ['Item', 'Category', 'Sale price (INR)', 'In stock'],
+      ...state.products.map((p) => [p.name, p.category, p.sale, p.qty]),
+    ]);
   }
   page(a);
 }
@@ -1525,7 +1974,11 @@ function edit(old, defaultKind = 'Product') {
       input('Description', 'desc', p.desc) +
       input('HSN/SAC code', 'hsn', p.hsn) +
       input('Batch number', 'batch', p.batch) +
-      input('Serial number', 'serial', p.serial) +
+      input('Serial / IMEI number', 'serial', p.serial) +
+      '<div class="grid-2">' +
+      input('MRP (₹)', 'mrp', p.mrp ?? 0, 'type="number" min="0" step="0.01"') +
+      input('Quality type', 'quality', p.quality || '') +
+      '</div>' +
       '<label>Item photo<input type="file" name="picture" accept="image/*"></label>' +
       '<div class="line"><button type="button" id="priceTab">Pricing</button><button type="button" id="stockTab">Stock</button></div>' +
       '<section id="priceFields">' +
@@ -1541,8 +1994,8 @@ function edit(old, defaultKind = 'Product') {
       '</section>' +
       '<section hidden id="stockFields">' +
       (old
-        ? '<p>In stock · ' + p.qty + '</p>'
-        : input('Opening stock', 'qty', 0, 'type="number" step="1" min="0" required')) +
+        ? '<p>In stock · ' + qtyFmt(p.qty) + '</p>'
+        : input('Opening stock', 'qty', 0, 'type="number" step="1" required')) +
       '</section>',
     async (d) => {
       const name = d.name.trim();
@@ -1558,6 +2011,8 @@ function edit(old, defaultKind = 'Product') {
         hsn: d.hsn,
         batch: d.batch,
         serial: d.serial,
+        mrp: Number(d.mrp || 0),
+        quality: d.quality || '',
         basis: d.basis,
         photo,
         sale: Number(d.sale),
@@ -1571,7 +2026,7 @@ function edit(old, defaultKind = 'Product') {
       if (!old) {
         query = '';
         itemTab = d.kind === 'Service' ? 'SERVICE' : 'PRODUCT';
-        screen = 'items';
+        if (screen !== 'homeItems') screen = 'items';
       }
     }
   );
@@ -1611,26 +2066,46 @@ function edit(old, defaultKind = 'Product') {
 }
 
 document.addEventListener('click', (e) => {
+  const printBtn = e.target.closest('[data-print-tx]');
+  if (printBtn) {
+    e.stopPropagation();
+    const entry = state.entries.find((x) => x.id === printBtn.dataset.printTx);
+    if (entry) printTransaction(entry);
+    return;
+  }
+
+  const shareTxBtn = e.target.closest('[data-share-tx]');
+  if (shareTxBtn) {
+    e.stopPropagation();
+    const entry = state.entries.find((x) => x.id === shareTxBtn.dataset.shareTx);
+    if (entry) shareTransaction(entry);
+    return;
+  }
+
+  const menuTxBtn = e.target.closest('[data-menu-tx]');
+  if (menuTxBtn) {
+    e.stopPropagation();
+    const entry = state.entries.find((x) => x.id === menuTxBtn.dataset.menuTx);
+    if (entry) openTxMenuSheet(entry);
+    return;
+  }
+
   const shareBtn = e.target.closest('[data-share-item]');
   if (shareBtn) {
     e.stopPropagation();
     const item = state.products.find((x) => x.id === shareBtn.dataset.shareItem);
     if (item) {
-      download(
-        'item.csv',
-        csv([
-          ['Item', 'Barcode', 'Category', 'Sale price', 'Purchase price', 'In stock'],
-          [item.name, item.code, item.category, item.sale, item.cost, item.qty],
-        ]),
-        'text/csv'
-      );
+      exportExcelCsv('item.csv', [
+        ['Item', 'Barcode', 'Category', 'Sale price', 'Purchase price', 'In stock'],
+        [item.name, item.code, item.category, item.sale, item.cost, item.qty],
+      ]);
     }
     return;
   }
 
-  const pfBtn = e.target.closest('[data-party-filter]');
-  if (pfBtn) {
-    partyFilter = pfBtn.dataset.partyFilter;
+  const rmTxChip = e.target.closest('[data-remove-tx-filter]');
+  if (rmTxChip) {
+    txFilterTypes = txFilterTypes.filter((t) => t !== rmTxChip.dataset.removeTxFilter);
     render();
     return;
   }
@@ -1674,6 +2149,7 @@ document.addEventListener('click', (e) => {
 
   const partyEl = e.target.closest('[data-party]');
   if (partyEl) {
+    backTarget = screen === 'All Parties' ? 'All Parties' : 'Parties';
     partyId = partyEl.dataset.party;
     go('party');
     return;
@@ -1681,8 +2157,25 @@ document.addEventListener('click', (e) => {
 
   const prodEl = e.target.closest('[data-id]');
   if (prodEl) {
+    backTarget = screen === 'homeItems' ? 'homeItems' : 'items';
     selected = prodEl.dataset.id;
     go('detail');
+  }
+});
+
+// Mobile keyboard handling: unfix bottom bars and scroll focused input into view
+if (typeof window !== 'undefined' && window.visualViewport) {
+  const baseH = window.innerHeight;
+  window.visualViewport.addEventListener('resize', () => {
+    const kbdOpen = baseH - window.visualViewport.height > 140;
+    document.body.classList.toggle('kbd-open', kbdOpen);
+  });
+}
+
+document.addEventListener('focusin', (e) => {
+  const t = e.target;
+  if (t && ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) && typeof t.scrollIntoView === 'function') {
+    setTimeout(() => t.scrollIntoView({ block: 'center', behavior: 'smooth' }), 180);
   }
 });
 
@@ -1706,7 +2199,12 @@ async function refreshState() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && authState.authenticated && !modal.open) {
+  if (
+    document.visibilityState === 'visible' &&
+    authState.authenticated &&
+    !modal.open &&
+    !['saleForm', 'purchaseForm', 'addLineItem'].includes(screen)
+  ) {
     refreshState()
       .then(render)
       .catch(() => render());
@@ -1736,7 +2234,11 @@ async function boot() {
   render();
 }
 
-if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof window.addEventListener === 'function') {
+if (
+  typeof navigator !== 'undefined' &&
+  'serviceWorker' in navigator &&
+  typeof window.addEventListener === 'function'
+) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   });

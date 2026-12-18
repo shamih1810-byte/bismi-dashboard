@@ -1,9 +1,10 @@
-const STATIC_CACHE = 'bm-static-v1';
+const STATIC_CACHE = 'bm-static-v2';
 const PUBLIC_ASSETS = [
   '/manifest.webmanifest',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
   '/app.js',
+  '/billing.js',
   '/reports.js',
   '/shop.js',
 ];

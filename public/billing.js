@@ -1,0 +1,1227 @@
+let draftBill = null;
+let draftLine = null;
+let billingSaving = false;
+
+function nextBillNumber(type) {
+  const isSaleFamily = ['Sale', 'Sale Order', 'Credit Note'].includes(type);
+  const seq = isSaleFamily ? state.nextInvoiceSeq || 1 : state.nextBillSeq || 1;
+  const prefix =
+    type === 'Sale'
+      ? 'INV'
+      : type === 'Sale Order'
+      ? 'SO'
+      : type === 'Credit Note'
+      ? 'CN'
+      : type === 'Purchase'
+      ? 'BILL'
+      : type === 'Purchase Order'
+      ? 'PO'
+      : 'DN';
+  return `${prefix}-${String(seq).padStart(4, '0')}`;
+}
+
+function newBillDraft(type = 'Sale', existingEntry = null) {
+  const isSaleFamily = ['Sale', 'Sale Order', 'Credit Note'].includes(type);
+  if (existingEntry) {
+    const p = state.parties.find((x) => x.id === existingEntry.party);
+    const items =
+      Array.isArray(existingEntry.items) && existingEntry.items.length
+        ? existingEntry.items.map((it) => ({ ...it }))
+        : existingEntry.productId
+        ? [
+            {
+              productId: existingEntry.productId,
+              name:
+                state.products.find((pr) => pr.id === existingEntry.productId)?.name ||
+                existingEntry.note ||
+                'Item',
+              qty: Number(existingEntry.qty || 1),
+              unit: 'Piece',
+              rate: Number(existingEntry.unitRate || existingEntry.amount || 0),
+              taxMode: 'Without Tax',
+              taxRate: 0,
+              taxAmount: 0,
+              discount: 0,
+              total: Number(existingEntry.amount || 0),
+              description: '',
+              serialNumbers: [],
+              batch: '',
+              mrp: 0,
+              quality: '',
+              barcode: '',
+            },
+          ]
+        : [];
+    const payments =
+      Array.isArray(existingEntry.payments) && existingEntry.payments.length
+        ? existingEntry.payments.map((pm) => ({ ...pm }))
+        : existingEntry.receivedAmount > 0
+        ? [
+            {
+              method: existingEntry.paymentType === 'Credit' ? 'Cash' : existingEntry.paymentType || 'Cash',
+              account: existingEntry.channel === 'Bank' ? 'Bank' : 'Cash',
+              amount: Number(existingEntry.receivedAmount),
+              reference: '',
+            },
+          ]
+        : [];
+
+    return {
+      editId: existingEntry.id,
+      type: existingEntry.type,
+      returnScreen: screen,
+      mode: existingEntry.channel === 'Credit' || existingEntry.balanceDue > 0 ? 'Credit' : 'Cash',
+      invoiceNo: existingEntry.invoiceNo || nextBillNumber(existingEntry.type),
+      date: existingEntry.date || today(),
+      party: existingEntry.party || '',
+      phone: p?.phone || '',
+      items,
+      discountTotal: Number(existingEntry.discountTotal || 0),
+      receivedAmount: Number(existingEntry.receivedAmount ?? 0),
+      paymentMethod:
+        payments[0]?.method ||
+        (existingEntry.channel && existingEntry.channel !== 'Credit' ? existingEntry.channel : 'Cash'),
+      payments,
+      useMultiplePayments: payments.length > 1,
+      stateOfSupply: existingEntry.stateOfSupply || state.defaultState || '',
+      note: '',
+      terms: existingEntry.terms || '',
+      attachments: Array.isArray(existingEntry.attachments) ? [...existingEntry.attachments] : [],
+      idempotencyKey: crypto.randomUUID(),
+    };
+  }
+
+  return {
+    editId: null,
+    type,
+    returnScreen: screen,
+    mode: isSaleFamily ? 'Cash' : 'Cash',
+    invoiceNo: nextBillNumber(type),
+    date: today(),
+    party: screen === 'party' && partyId ? partyId : '',
+    phone:
+      screen === 'party' && partyId
+        ? state.parties.find((x) => x.id === partyId)?.phone || ''
+        : '',
+    items: [],
+    discountTotal: 0,
+    receivedAmount: 0,
+    receivedTouched: false,
+    paymentMethod: 'Cash',
+    payments: [],
+    useMultiplePayments: false,
+    stateOfSupply: state.defaultState || '',
+    note: '',
+    terms: '',
+    attachments: [],
+    idempotencyKey: crypto.randomUUID(),
+  };
+}
+
+function calcLineMetrics(line) {
+  const qty = Math.max(1, Number(line.qty || 1));
+  const rate = Math.max(0, Number(line.rate || 0));
+  const discount = Math.max(0, Number(line.discount || 0));
+  const taxRate = Math.max(0, Number(line.taxRate || 0));
+  const base = Math.round(qty * rate * 100) / 100;
+  const afterDisc = Math.max(0, Math.round((base - discount) * 100) / 100);
+  const taxAmount =
+    line.taxMode === 'With Tax'
+      ? Math.round((afterDisc - afterDisc / (1 + taxRate / 100)) * 100) / 100
+      : Math.round(((afterDisc * taxRate) / 100) * 100) / 100;
+  const total =
+    line.taxMode === 'With Tax' ? afterDisc : Math.round((afterDisc + taxAmount) * 100) / 100;
+  return { base, taxAmount, total };
+}
+
+function calcDraftTotals(bill) {
+  let subtotal = 0;
+  let itemTax = 0;
+  let itemDiscount = 0;
+  let totalQty = 0;
+  let itemsSum = 0;
+  for (const it of bill.items) {
+    const m = calcLineMetrics(it);
+    subtotal = Math.round((subtotal + m.base) * 100) / 100;
+    itemTax = Math.round((itemTax + m.taxAmount) * 100) / 100;
+    itemDiscount = Math.round((itemDiscount + Number(it.discount || 0)) * 100) / 100;
+    totalQty += Number(it.qty || 0);
+    itemsSum = Math.round((itemsSum + m.total) * 100) / 100;
+  }
+  const extraDisc = Math.max(0, Number(bill.discountTotal || 0));
+  const totalDiscount = Math.round((itemDiscount + extraDisc) * 100) / 100;
+  const grandTotal = Math.max(0, Math.round((itemsSum - extraDisc) * 100) / 100);
+
+  let paid = 0;
+  if (bill.useMultiplePayments) {
+    paid = Math.round(bill.payments.reduce((s, p) => s + Number(p.amount || 0), 0) * 100) / 100;
+  } else if (bill.receivedTouched || bill.editId) {
+    paid = Math.min(grandTotal, Math.max(0, Number(bill.receivedAmount || 0)));
+  } else {
+    paid = bill.mode === 'Credit' ? 0 : grandTotal;
+  }
+  const balanceDue = Math.max(0, Math.round((grandTotal - paid) * 100) / 100);
+  return { subtotal, itemTax, totalDiscount, totalQty, grandTotal, paid, balanceDue };
+}
+
+function startSaleOrPurchasePage(type = 'Sale', existingEntry = null) {
+  draftBill = newBillDraft(type, existingEntry);
+  const isPurchase = ['Purchase', 'Purchase Order', 'Debit Note'].includes(type);
+  go(isPurchase ? 'purchaseForm' : 'saleForm');
+}
+
+function startAddLineItem(editIndex = -1, preselectedProduct = null) {
+  const isPurchase = ['Purchase', 'Purchase Order', 'Debit Note'].includes(draftBill.type);
+  if (editIndex >= 0 && draftBill.items[editIndex]) {
+    draftLine = {
+      editIndex,
+      searchText: draftBill.items[editIndex].name,
+      ...draftBill.items[editIndex],
+      serialNumbers: [...(draftBill.items[editIndex].serialNumbers || [])],
+    };
+  } else if (preselectedProduct) {
+    const p = preselectedProduct;
+    draftLine = {
+      editIndex: -1,
+      searchText: p.name,
+      productId: p.id,
+      name: p.name,
+      qty: 1,
+      unit: p.unit || 'Piece',
+      rate: isPurchase ? Number(p.cost || 0) : Number(p.sale || 0),
+      taxMode: p.basis === 'With tax' ? 'With Tax' : 'Without Tax',
+      taxRate: 0,
+      discount: 0,
+      description: p.desc || '',
+      serialNumbers: p.serial ? [p.serial] : [],
+      batch: p.batch || '',
+      mrp: Number(p.mrp || 0),
+      quality: p.quality || '',
+      barcode: p.code || '',
+    };
+  } else {
+    draftLine = {
+      editIndex: -1,
+      searchText: '',
+      productId: '',
+      name: '',
+      qty: 1,
+      unit: 'Piece',
+      rate: 0,
+      taxMode: 'Without Tax',
+      taxRate: 0,
+      discount: 0,
+      description: '',
+      serialNumbers: [],
+      batch: '',
+      mrp: 0,
+      quality: '',
+      barcode: '',
+    };
+  }
+  go('addLineItem');
+}
+
+function openFieldConfigModal() {
+  const cfg = state.itemFieldConfig || { batch: true, serial: true, mrp: true, quality: true };
+  openForm(
+    'Billing & Item Field Settings',
+    '<p class="muted" style="margin-top:0">Configure optional fields shown when adding items to Sale/Purchase bills.</p>' +
+      '<label class="sheet-opt"><span>Serial / IMEI Numbers</span><input type="checkbox" name="serial"' +
+      (cfg.serial !== false ? ' checked' : '') +
+      '></label>' +
+      '<label class="sheet-opt"><span>Batch Details</span><input type="checkbox" name="batch"' +
+      (cfg.batch !== false ? ' checked' : '') +
+      '></label>' +
+      '<label class="sheet-opt"><span>MRP</span><input type="checkbox" name="mrp"' +
+      (cfg.mrp !== false ? ' checked' : '') +
+      '></label>' +
+      '<label class="sheet-opt"><span>Quality Type</span><input type="checkbox" name="quality"' +
+      (cfg.quality !== false ? ' checked' : '') +
+      '></label>' +
+      input('Default State of Supply', 'defaultState', state.defaultState || ''),
+    async (d) => {
+      const res = await api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          defaultState: d.defaultState || '',
+          itemFieldConfig: {
+            serial: Boolean(d.serial),
+            batch: Boolean(d.batch),
+            mrp: Boolean(d.mrp),
+            quality: Boolean(d.quality),
+          },
+        }),
+      });
+      if (res) state = res;
+    },
+    { btnClass: 'primary', saveLabel: 'Save Settings' }
+  );
+}
+
+function renderSalePurchasePage(isPurchase) {
+  if (!draftBill) draftBill = newBillDraft(isPurchase ? 'Purchase' : 'Sale');
+  const bill = draftBill;
+  const totals = calcDraftTotals(bill);
+  const accentBtn = isPurchase ? 'primary' : 'red';
+  const toggleActiveCls = isPurchase ? 'active blue-on' : 'active red-on';
+  const partyLabel = isPurchase ? 'Supplier' : 'Customer';
+  const selectedParty = state.parties.find((p) => p.id === bill.party);
+
+  setHeader(
+    'back',
+    (bill.editId ? 'Edit ' : '') + bill.type,
+    '<div class="toggle-pill" style="margin-right:2px">' +
+      '<button type="button" id="modeCashBtn" class="' +
+      (bill.mode === 'Cash' ? toggleActiveCls : '') +
+      '">Cash</button>' +
+      '<button type="button" id="modeCreditBtn" class="' +
+      (bill.mode === 'Credit' ? toggleActiveCls : '') +
+      '">Credit</button>' +
+      '</div>' +
+      '<button type="button" class="icon-btn" data-act="billingSettings" aria-label="Settings">' +
+      ICONS.settings +
+      '</button>'
+  );
+
+  const itemsHtml =
+    bill.items
+      .map((it, idx) => {
+        const m = calcLineMetrics(it);
+        const serials = (it.serialNumbers || []).length
+          ? '<div class="serial-chips">' +
+            it.serialNumbers.map((s) => '<span class="serial-chip">IMEI/SN: ' + esc(s) + '</span>').join('') +
+            '</div>'
+          : '';
+        return (
+          '<div class="line-item-card">' +
+          '<div class="line"><b>' +
+          esc(it.name) +
+          '</b><b>' +
+          money(m.total) +
+          '</b></div>' +
+          '<div class="party-sub">' +
+          '<span>Qty: ' +
+          it.qty +
+          ' ' +
+          esc(it.unit) +
+          ' × ' +
+          money(it.rate) +
+          '</span>' +
+          (it.discount ? '<span>Disc: ' + money(it.discount) + '</span>' : '') +
+          (m.taxAmount ? '<span>Tax: ' + money(m.taxAmount) + '</span>' : '') +
+          '<span>Subtotal: ' +
+          money(m.base) +
+          '</span>' +
+          '</div>' +
+          serials +
+          '<div class="btn-row" style="margin:8px 0 0">' +
+          '<button type="button" class="plain" data-edit-line="' +
+          idx +
+          '">Edit</button>' +
+          '<button type="button" class="plain danger" data-del-line="' +
+          idx +
+          '">Remove</button>' +
+          '</div></div>'
+        );
+      })
+      .join('') || '<div class="muted" style="padding:8px 0">No items added yet. Tap Add Items below.</div>';
+
+  const paymentsHtml = bill.useMultiplePayments
+    ? '<div>' +
+      bill.payments
+        .map(
+          (pm, idx) =>
+            '<div class="grid-2" style="margin-bottom:8px;align-items:end">' +
+            '<label>Method<select data-pay-method="' +
+            idx +
+            '">' +
+            ['Cash', 'Bank', 'UPI', 'Card', 'Cheque']
+              .map(
+                (m) =>
+                  '<option value="' +
+                  m +
+                  '"' +
+                  (pm.method === m ? ' selected' : '') +
+                  '>' +
+                  m +
+                  '</option>'
+              )
+              .join('') +
+            '</select></label>' +
+            '<div style="display:flex;gap:6px;align-items:end">' +
+            '<label style="flex:1">Amount (₹)<input type="number" min="0" step="0.01" data-pay-amt="' +
+            idx +
+            '" value="' +
+            esc(pm.amount) +
+            '"></label>' +
+            '<button type="button" class="plain danger" data-del-pay="' +
+            idx +
+            '">✕</button>' +
+            '</div></div>'
+        )
+        .join('') +
+      '<button type="button" id="addPaySplitBtn" class="plain" style="color:var(--blue)">+ Add Payment Method</button></div>'
+    : '<div class="grid-2">' +
+      '<label>' +
+      (isPurchase ? 'Paid Amount (₹)' : 'Received Amount (₹)') +
+      '<input id="billReceivedInput" type="number" min="0" step="0.01" value="' +
+      esc(totals.paid) +
+      '"></label>' +
+      '<label>Payment Method<select id="billPayMethod">' +
+      ['Cash', 'Bank', 'UPI', 'Card', 'Cheque']
+        .map(
+          (m) =>
+            '<option value="' +
+            m +
+            '"' +
+            (bill.paymentMethod === m ? ' selected' : '') +
+            '>' +
+            m +
+            '</option>'
+        )
+        .join('') +
+      '</select></label></div>';
+
+  const attachHtml = isPurchase
+    ? '<div class="section-card">' +
+      '<h3>Attachments &amp; Terms</h3>' +
+      '<div class="grid-2">' +
+      '<label>Image Attachment<input type="file" id="billImgAttach" accept="image/*"></label>' +
+      '<label>Document Attachment<input type="file" id="billDocAttach" accept=".pdf,.doc,.docx,.txt,image/*"></label>' +
+      '</div>' +
+      (bill.attachments.length
+        ? '<div class="serial-chips" style="margin-bottom:8px">' +
+          bill.attachments
+            .map(
+              (a, i) =>
+                '<span class="serial-chip">' +
+                esc(a.name) +
+                ' <button type="button" data-del-attach="' +
+                i +
+                '">×</button></span>'
+            )
+            .join('') +
+          '</div>'
+        : '') +
+      '<label>Terms &amp; Conditions<textarea id="billTermsInput" rows="2">' +
+      esc(bill.terms) +
+      '</textarea></label>' +
+      '</div>'
+    : '';
+
+  panel.innerHTML =
+    '<div class="form-page">' +
+    '<div class="section-card">' +
+    '<div class="grid-2">' +
+    '<label>' +
+    (isPurchase ? 'Bill Number' : 'Invoice Number') +
+    '<input id="billNoInput" value="' +
+    esc(bill.invoiceNo) +
+    '"></label>' +
+    '<label>Date<input id="billDateInput" type="date" value="' +
+    esc(bill.date) +
+    '"></label>' +
+    '</div>' +
+    '<div class="line" style="align-items:end;gap:8px">' +
+    '<label style="flex:1;margin-bottom:0">' +
+    partyLabel +
+    '<select id="billPartySelect">' +
+    '<option value="">Walk-in / Cash</option>' +
+    state.parties
+      .map(
+        (p) =>
+          '<option value="' +
+          esc(p.id) +
+          '"' +
+          (bill.party === p.id ? ' selected' : '') +
+          '>' +
+          esc(p.name) +
+          (p.phone ? ' (' + esc(p.phone) + ')' : '') +
+          '</option>'
+      )
+      .join('') +
+    '</select></label>' +
+    '<button type="button" id="billQuickParty" style="margin-bottom:0;white-space:nowrap">+ New</button>' +
+    '</div>' +
+    '<div class="grid-2" style="margin-top:8px">' +
+    '<label>' +
+    partyLabel +
+    ' Phone<input id="billPhoneInput" type="tel" value="' +
+    esc(bill.phone) +
+    '"></label>' +
+    (isPurchase
+      ? '<div style="padding-top:10px"><small class="muted">Existing Balance</small><div class="' +
+        (selectedParty
+          ? balance(selectedParty) > 0
+            ? 'green'
+            : balance(selectedParty) < 0
+            ? 'danger'
+            : ''
+          : 'muted') +
+        '" style="font-weight:700;font-size:15px;margin-top:4px">' +
+        (selectedParty
+          ? money(Math.abs(balance(selectedParty))) + ' (' + balanceText(balance(selectedParty)) + ')'
+          : 'No supplier selected') +
+        '</div></div>'
+      : '<label>State of Supply<input id="billStateInput" value="' +
+        esc(bill.stateOfSupply) +
+        '"></label>') +
+    '</div></div>' +
+    '<div class="section-card">' +
+    '<div class="line" style="margin-bottom:10px"><h3>Billed Items (' +
+    totals.totalQty +
+    ')</h3>' +
+    '<button type="button" class="square-btn" id="billBarcodeBtn" aria-label="Barcode scan">' +
+    ICONS.barcode +
+    '</button></div>' +
+    itemsHtml +
+    '<button type="button" id="billAddItemsBtn" class="' +
+    accentBtn +
+    '" style="width:100%;margin-top:8px">+ Add Items</button>' +
+    '</div>' +
+    '<div class="section-card">' +
+    '<h3>Summary &amp; Payment</h3>' +
+    '<div class="line"><span>Subtotal</span><b>' +
+    money(totals.subtotal) +
+    '</b></div>' +
+    '<div class="line" style="margin-top:6px"><span>Item + Extra Discount</span><b>' +
+    money(totals.totalDiscount) +
+    '</b></div>' +
+    '<div class="line" style="margin-top:6px"><span>Total Tax</span><b>' +
+    money(totals.itemTax) +
+    '</b></div>' +
+    '<div class="line" style="margin-top:6px"><span>Total Quantity</span><b>' +
+    totals.totalQty +
+    '</b></div>' +
+    '<label>Additional Bill Discount (₹)<input id="billExtraDisc" type="number" min="0" step="0.01" value="' +
+    esc(bill.discountTotal) +
+    '"></label>' +
+    '<div class="line" style="font-size:17px;margin:8px 0"><b>Total Amount</b><b>' +
+    money(totals.grandTotal) +
+    '</b></div>' +
+    '<div class="line" style="margin-bottom:8px"><span>Payment Type: <b>' +
+    esc(
+      bill.useMultiplePayments
+        ? 'Multiple'
+        : totals.paid === 0
+        ? 'Credit'
+        : totals.balanceDue > 0
+        ? 'Partial'
+        : bill.paymentMethod
+    ) +
+    '</b></span>' +
+    '<button type="button" id="toggleMultiPay" class="plain" style="color:var(--blue);font-size:13px">' +
+    (bill.useMultiplePayments ? 'Use Single Payment' : 'Multiple Payments') +
+    '</button></div>' +
+    paymentsHtml +
+    '<div class="line" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line)"><span>Balance Due</span><b class="' +
+    (totals.balanceDue > 0 ? 'danger' : 'green') +
+    '">' +
+    money(totals.balanceDue) +
+    '</b></div>' +
+    (isPurchase
+      ? '<label>State of Supply<input id="billStateInput" value="' + esc(bill.stateOfSupply) + '"></label>'
+      : '') +
+    '<label>Description / Notes<textarea id="billNotesInput" rows="2">' +
+    esc(bill.note) +
+    '</textarea></label>' +
+    '</div>' +
+    attachHtml +
+    '</div>';
+
+  fabHost.innerHTML =
+    '<div class="fixed-form-bar">' +
+    '<button type="button" class="grow" id="billSaveNewBtn">Save &amp; New</button>' +
+    '<button type="button" class="grow ' +
+    accentBtn +
+    '" id="billSaveBtn">' +
+    (bill.editId ? 'Update' : 'Save') +
+    '</button>' +
+    '<button type="button" class="icon-btn" id="billMoreBtn" aria-label="More bill options">' +
+    ICONS.dots +
+    '</button>' +
+    '</div>';
+
+  bindSalePurchaseEvents(isPurchase);
+}
+
+function bindSalePurchaseEvents(isPurchase) {
+  const bill = draftBill;
+  const rerender = () => render();
+
+  const cashBtn = document.getElementById('modeCashBtn');
+  const creditBtn = document.getElementById('modeCreditBtn');
+  if (cashBtn) {
+    cashBtn.onclick = () => {
+      bill.mode = 'Cash';
+      bill.receivedTouched = false;
+      bill.useMultiplePayments = false;
+      rerender();
+    };
+  }
+  if (creditBtn) {
+    creditBtn.onclick = () => {
+      bill.mode = 'Credit';
+      bill.receivedTouched = false;
+      bill.useMultiplePayments = false;
+      bill.receivedAmount = 0;
+      rerender();
+    };
+  }
+
+  document.getElementById('billNoInput').oninput = (e) => {
+    bill.invoiceNo = e.target.value;
+  };
+  document.getElementById('billDateInput').oninput = (e) => {
+    bill.date = e.target.value;
+  };
+  document.getElementById('billPartySelect').onchange = (e) => {
+    bill.party = e.target.value;
+    const p = state.parties.find((x) => x.id === bill.party);
+    bill.phone = p?.phone || '';
+    rerender();
+  };
+  document.getElementById('billPhoneInput').oninput = (e) => {
+    bill.phone = e.target.value;
+  };
+  document.getElementById('billQuickParty').onclick = () => {
+    partyForm(null, (created) => {
+      bill.party = created.id;
+      bill.phone = created.phone || '';
+    });
+  };
+  document.getElementById('billAddItemsBtn').onclick = () => startAddLineItem(-1);
+  document.getElementById('billBarcodeBtn').onclick = () => {
+    openBarcodeModal((matchedProduct) => {
+      if (matchedProduct) startAddLineItem(-1, matchedProduct);
+    });
+  };
+
+  document.querySelectorAll('[data-edit-line]').forEach((btnEl) => {
+    btnEl.onclick = () => startAddLineItem(Number(btnEl.dataset.editLine));
+  });
+  document.querySelectorAll('[data-del-line]').forEach((btnEl) => {
+    btnEl.onclick = () => {
+      bill.items.splice(Number(btnEl.dataset.delLine), 1);
+      rerender();
+    };
+  });
+
+  document.getElementById('billExtraDisc').oninput = (e) => {
+    bill.discountTotal = Number(e.target.value || 0);
+    rerender();
+  };
+
+  document.getElementById('toggleMultiPay').onclick = () => {
+    bill.useMultiplePayments = !bill.useMultiplePayments;
+    if (bill.useMultiplePayments && !bill.payments.length) {
+      const t = calcDraftTotals(bill);
+      bill.payments = [{ method: bill.paymentMethod || 'Cash', account: 'Cash', amount: t.paid, reference: '' }];
+    }
+    rerender();
+  };
+
+  if (bill.useMultiplePayments) {
+    document.querySelectorAll('[data-pay-method]').forEach((sel) => {
+      sel.onchange = (e) => {
+        const idx = Number(sel.dataset.payMethod);
+        bill.payments[idx].method = e.target.value;
+        bill.payments[idx].account = e.target.value === 'Cash' ? 'Cash' : 'Bank';
+      };
+    });
+    document.querySelectorAll('[data-pay-amt]').forEach((inp) => {
+      inp.oninput = (e) => {
+        bill.payments[Number(inp.dataset.payAmt)].amount = Number(e.target.value || 0);
+        rerender();
+      };
+    });
+    document.querySelectorAll('[data-del-pay]').forEach((b) => {
+      b.onclick = () => {
+        bill.payments.splice(Number(b.dataset.delPay), 1);
+        rerender();
+      };
+    });
+    const addSplit = document.getElementById('addPaySplitBtn');
+    if (addSplit) {
+      addSplit.onclick = () => {
+        bill.payments.push({ method: 'Bank', account: 'Bank', amount: 0, reference: '' });
+        rerender();
+      };
+    }
+  } else {
+    const recInput = document.getElementById('billReceivedInput');
+    if (recInput) {
+      recInput.oninput = (e) => {
+        bill.receivedTouched = true;
+        bill.receivedAmount = Number(e.target.value || 0);
+      };
+      recInput.onblur = () => rerender();
+    }
+    const pmSel = document.getElementById('billPayMethod');
+    if (pmSel) {
+      pmSel.onchange = (e) => {
+        bill.paymentMethod = e.target.value;
+      };
+    }
+  }
+
+  const stInp = document.getElementById('billStateInput');
+  if (stInp) stInp.oninput = (e) => (bill.stateOfSupply = e.target.value);
+  const notesInp = document.getElementById('billNotesInput');
+  if (notesInp) notesInp.oninput = (e) => (bill.note = e.target.value);
+  const termsInp = document.getElementById('billTermsInput');
+  if (termsInp) termsInp.oninput = (e) => (bill.terms = e.target.value);
+
+  const bindAttach = (id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.onchange = () => {
+      const f = el.files[0];
+      if (!f) return;
+      if (f.size > 900000) {
+        alert('Choose a file under 900 KB.');
+        el.value = '';
+        return;
+      }
+      const r = new FileReader();
+      r.onload = () => {
+        bill.attachments.push({ name: f.name, type: f.type, size: f.size, data: r.result });
+        rerender();
+      };
+      r.readAsDataURL(f);
+    };
+  };
+  bindAttach('billImgAttach');
+  bindAttach('billDocAttach');
+  document.querySelectorAll('[data-del-attach]').forEach((b) => {
+    b.onclick = () => {
+      bill.attachments.splice(Number(b.dataset.delAttach), 1);
+      rerender();
+    };
+  });
+
+  const submitBill = async (saveAndNew) => {
+    if (billingSaving) return;
+    if (!bill.items.length) {
+      alert('Add at least one item before saving.');
+      return;
+    }
+    const totals = calcDraftTotals(bill);
+    if (totals.balanceDue > 0 && !bill.party && !['Sale Order', 'Purchase Order'].includes(bill.type)) {
+      alert('Select a party for a credit or partial-payment bill.');
+      return;
+    }
+    const paymentsPayload = bill.useMultiplePayments
+      ? bill.payments.filter((p) => Number(p.amount) > 0)
+      : totals.paid > 0
+      ? [
+          {
+            method: bill.paymentMethod || 'Cash',
+            account: bill.paymentMethod === 'Cash' ? 'Cash' : 'Bank',
+            amount: totals.paid,
+            reference: '',
+          },
+        ]
+      : [];
+
+    const payload = {
+      type: bill.type,
+      invoiceNo: bill.invoiceNo.trim(),
+      date: bill.date,
+      party: bill.party,
+      items: bill.items,
+      discountTotal: Number(bill.discountTotal || 0),
+      receivedAmount: totals.paid,
+      payments: paymentsPayload,
+      paymentMethod: bill.paymentMethod,
+      channel:
+        totals.paid === 0
+          ? 'Credit'
+          : paymentsPayload.length > 1
+          ? 'Multiple'
+          : totals.balanceDue > 0
+          ? 'Partial'
+          : paymentsPayload[0]?.account || 'Cash',
+      stateOfSupply: bill.stateOfSupply,
+      note: bill.note,
+      terms: bill.terms,
+      attachments: bill.attachments,
+      idempotencyKey: bill.editId ? undefined : bill.idempotencyKey,
+    };
+
+    billingSaving = true;
+    const saveBtn = document.getElementById('billSaveBtn');
+    const saveNewBtn = document.getElementById('billSaveNewBtn');
+    if (saveBtn) saveBtn.disabled = true;
+    if (saveNewBtn) saveNewBtn.disabled = true;
+    try {
+      const url = bill.editId
+        ? '/api/transactions/' + encodeURIComponent(bill.editId)
+        : '/api/transactions';
+      const method = bill.editId ? 'PUT' : 'POST';
+      const res = await api(url, { method, body: JSON.stringify(payload) });
+      if (res && res.state) state = res.state;
+      if (saveAndNew) {
+        draftBill = newBillDraft(bill.type);
+        render();
+      } else {
+        const dest = bill.returnScreen && !['saleForm', 'purchaseForm', 'addLineItem'].includes(bill.returnScreen)
+          ? bill.returnScreen
+          : 'Transactions';
+        draftBill = null;
+        go(dest);
+      }
+    } catch (err) {
+      alert(err.message || 'Could not save bill.');
+    } finally {
+      billingSaving = false;
+      if (saveBtn) saveBtn.disabled = false;
+      if (saveNewBtn) saveNewBtn.disabled = false;
+    }
+  };
+
+  document.getElementById('billSaveBtn').onclick = () => submitBill(false);
+  document.getElementById('billSaveNewBtn').onclick = () => submitBill(true);
+  document.getElementById('billMoreBtn').onclick = () => {
+    const types = isPurchase
+      ? ['Purchase', 'Purchase Order', 'Debit Note']
+      : ['Sale', 'Sale Order', 'Credit Note'];
+    openSheet(
+      'Bill Options',
+      '<div style="margin-bottom:8px;font-size:13px;color:var(--muted)">Transaction type</div>' +
+        types
+          .map(
+            (t) =>
+              '<button type="button" class="list-row" data-switch-bill="' +
+              esc(t) +
+              '">' +
+              esc(t) +
+              (bill.type === t ? ' ✓' : '') +
+              '</button>'
+          )
+          .join('') +
+        '<button type="button" class="list-row" id="sheetClearBill">Clear form</button>',
+      () => {
+        document.querySelectorAll('[data-switch-bill]').forEach((b) => {
+          b.onclick = () => {
+            bill.type = b.dataset.switchBill;
+            if (!bill.editId) bill.invoiceNo = nextBillNumber(bill.type);
+            closeSheet();
+            render();
+          };
+        });
+        document.getElementById('sheetClearBill').onclick = () => {
+          draftBill = newBillDraft(bill.type);
+          closeSheet();
+          render();
+        };
+      }
+    );
+  };
+}
+
+function renderAddLineItemPage() {
+  if (!draftBill) {
+    go('Parties');
+    return;
+  }
+  if (!draftLine) startAddLineItem(-1);
+  const line = draftLine;
+  const isPurchase = ['Purchase', 'Purchase Order', 'Debit Note'].includes(draftBill.type);
+  const cfg = state.itemFieldConfig || { batch: true, serial: true, mrp: true, quality: true };
+  const metrics = calcLineMetrics(line);
+  const accentBtn = isPurchase ? 'primary' : 'red';
+
+  setHeader('back', line.editIndex >= 0 ? 'Edit Item' : 'Add Items to ' + draftBill.type, '');
+
+  const q = String(line.searchText || '').trim();
+  const matchedProducts = q
+    ? state.products.filter((p) => matchesItemQuery(p, q)).slice(0, 8)
+    : state.products.slice(0, 8);
+
+  panel.innerHTML =
+    '<div class="form-page">' +
+    '<div class="section-card">' +
+    '<label>Item Name (search or type)<input id="liNameSearch" value="' +
+    esc(line.searchText) +
+    '" autocomplete="off"></label>' +
+    '<div class="picker-list" id="liPickerList">' +
+    (matchedProducts
+      .map(
+        (p) =>
+          '<button type="button" class="picker-item" data-pick-prod="' +
+          esc(p.id) +
+          '"><span><b>' +
+          esc(p.name) +
+          '</b>' +
+          (p.code ? ' <small class="muted">(' + esc(p.code) + ')</small>' : '') +
+          '</span><span class="' +
+          stockColorClass(p.qty) +
+          '">' +
+          qtyFmt(p.qty) +
+          ' · ' +
+          money(isPurchase ? p.cost : p.sale) +
+          '</span></button>'
+      )
+      .join('') || '<div class="muted" style="padding:10px">No saved items match. You can still enter a rate below.</div>') +
+    '</div>' +
+    '</div>' +
+    '<div class="section-card">' +
+    '<div class="grid-2">' +
+    '<label>Quantity<input id="liQty" type="number" min="1" step="1" value="' +
+    esc(line.qty) +
+    '"></label>' +
+    '<label>Unit<select id="liUnit">' +
+    ['Piece', 'Box', 'Pack', 'Kg', 'Meter', 'Set', 'Unit']
+      .map(
+        (u) =>
+          '<option value="' + u + '"' + (line.unit === u ? ' selected' : '') + '>' + u + '</option>'
+      )
+      .join('') +
+    '</select></label>' +
+    '</div>' +
+    '<div class="grid-2">' +
+    '<label>Rate per Unit (₹)<input id="liRate" type="number" min="0" step="0.01" value="' +
+    esc(line.rate) +
+    '"></label>' +
+    '<label>Discount (₹)<input id="liDiscount" type="number" min="0" step="0.01" value="' +
+    esc(line.discount) +
+    '"></label>' +
+    '</div>' +
+    '<div class="grid-2">' +
+    '<label>Tax Option<select id="liTaxMode">' +
+    ['Without Tax', 'With Tax']
+      .map(
+        (m) =>
+          '<option value="' +
+          m +
+          '"' +
+          (line.taxMode === m ? ' selected' : '') +
+          '>' +
+          m +
+          '</option>'
+      )
+      .join('') +
+    '</select></label>' +
+    '<label>Tax %<select id="liTaxRate">' +
+    [0, 5, 12, 18, 28]
+      .map(
+        (r) =>
+          '<option value="' +
+          r +
+          '"' +
+          (Number(line.taxRate) === r ? ' selected' : '') +
+          '>' +
+          r +
+          '%</option>'
+      )
+      .join('') +
+    '</select></label>' +
+    '</div>' +
+    '<label>Description<input id="liDesc" value="' +
+    esc(line.description) +
+    '"></label>' +
+    '</div>' +
+    (cfg.serial !== false || cfg.batch !== false || cfg.mrp !== false || cfg.quality !== false
+      ? '<div class="section-card">' +
+        '<h3>Mobile / Product Details</h3>' +
+        (cfg.serial !== false
+          ? '<div><label>Add Serial / IMEI Number</label>' +
+            '<div style="display:flex;gap:8px"><input id="liSerialInput" style="flex:1"><button type="button" id="liAddSerialBtn" class="primary">Add</button></div>' +
+            '<div class="serial-chips" id="liSerialChips">' +
+            (line.serialNumbers || [])
+              .map(
+                (s, i) =>
+                  '<span class="serial-chip">' +
+                  esc(s) +
+                  ' <button type="button" data-del-serial="' +
+                  i +
+                  '">×</button></span>'
+              )
+              .join('') +
+            '</div></div>'
+          : '') +
+        '<div class="grid-2" style="margin-top:8px">' +
+        (cfg.batch !== false
+          ? '<label>Batch Details<input id="liBatch" value="' + esc(line.batch) + '"></label>'
+          : '') +
+        (cfg.mrp !== false
+          ? '<label>MRP (₹)<input id="liMrp" type="number" min="0" step="0.01" value="' +
+            esc(line.mrp) +
+            '"></label>'
+          : '') +
+        (cfg.quality !== false
+          ? '<label>Quality Type<input id="liQuality" value="' + esc(line.quality) + '"></label>'
+          : '') +
+        '<label>Barcode<input id="liBarcode" value="' + esc(line.barcode) + '"></label>' +
+        '</div></div>'
+      : '') +
+    '<div class="section-card">' +
+    '<div class="line"><span>Subtotal</span><b>' +
+    money(metrics.base) +
+    '</b></div>' +
+    '<div class="line" style="margin-top:4px"><span>Tax</span><b>' +
+    money(metrics.taxAmount) +
+    '</b></div>' +
+    '<div class="line" style="margin-top:6px;font-size:16px"><b>Item Total</b><b id="liTotalDisp">' +
+    money(metrics.total) +
+    '</b></div>' +
+    '</div></div>';
+
+  fabHost.innerHTML =
+    '<div class="fixed-form-bar">' +
+    '<button type="button" class="grow" id="liSaveNewBtn">Save &amp; New</button>' +
+    '<button type="button" class="grow ' +
+    accentBtn +
+    '" id="liSaveBtn">Save</button>' +
+    '</div>';
+
+  bindAddLineEvents(isPurchase);
+}
+
+function bindAddLineEvents(isPurchase) {
+  const line = draftLine;
+  const updateTotals = () => {
+    const m = calcLineMetrics(line);
+    const el = document.getElementById('liTotalDisp');
+    if (el) el.textContent = money(m.total);
+  };
+
+  document.getElementById('liNameSearch').oninput = (e) => {
+    line.searchText = e.target.value;
+    line.name = e.target.value;
+    const listEl = document.getElementById('liPickerList');
+    const q = e.target.value.trim();
+    const hits = q ? state.products.filter((p) => matchesItemQuery(p, q)).slice(0, 8) : state.products.slice(0, 8);
+    listEl.innerHTML =
+      hits
+        .map(
+          (p) =>
+            '<button type="button" class="picker-item" data-pick-prod="' +
+            esc(p.id) +
+            '"><span><b>' +
+            esc(p.name) +
+            '</b>' +
+            (p.code ? ' <small class="muted">(' + esc(p.code) + ')</small>' : '') +
+            '</span><span class="' +
+            stockColorClass(p.qty) +
+            '">' +
+            qtyFmt(p.qty) +
+            ' · ' +
+            money(isPurchase ? p.cost : p.sale) +
+            '</span></button>'
+        )
+        .join('') || '<div class="muted" style="padding:10px">No matching items.</div>';
+    bindPickerClicks();
+  };
+
+  function bindPickerClicks() {
+    document.querySelectorAll('[data-pick-prod]').forEach((b) => {
+      b.onclick = () => {
+        const p = state.products.find((x) => x.id === b.dataset.pickProd);
+        if (!p) return;
+        line.productId = p.id;
+        line.name = p.name;
+        line.searchText = p.name;
+        line.unit = p.unit || 'Piece';
+        line.rate = isPurchase ? Number(p.cost || 0) : Number(p.sale || 0);
+        line.taxMode = p.basis === 'With tax' ? 'With Tax' : 'Without Tax';
+        line.description = p.desc || '';
+        line.batch = p.batch || '';
+        line.mrp = Number(p.mrp || 0);
+        line.quality = p.quality || '';
+        line.barcode = p.code || '';
+        if (p.serial && !(line.serialNumbers || []).includes(p.serial)) {
+          line.serialNumbers = [p.serial];
+        }
+        render();
+      };
+    });
+  }
+  bindPickerClicks();
+
+  document.getElementById('liQty').oninput = (e) => {
+    line.qty = Math.max(1, parseInt(e.target.value || '1', 10) || 1);
+    updateTotals();
+  };
+  document.getElementById('liUnit').onchange = (e) => (line.unit = e.target.value);
+  document.getElementById('liRate').oninput = (e) => {
+    line.rate = Number(e.target.value || 0);
+    updateTotals();
+  };
+  document.getElementById('liDiscount').oninput = (e) => {
+    line.discount = Number(e.target.value || 0);
+    updateTotals();
+  };
+  document.getElementById('liTaxMode').onchange = (e) => {
+    line.taxMode = e.target.value;
+    updateTotals();
+  };
+  document.getElementById('liTaxRate').onchange = (e) => {
+    line.taxRate = Number(e.target.value || 0);
+    updateTotals();
+  };
+  document.getElementById('liDesc').oninput = (e) => (line.description = e.target.value);
+
+  const addSerBtn = document.getElementById('liAddSerialBtn');
+  if (addSerBtn) {
+    addSerBtn.onclick = () => {
+      const inp = document.getElementById('liSerialInput');
+      const val = inp.value.trim();
+      if (!val) return;
+      line.serialNumbers = line.serialNumbers || [];
+      if (!line.serialNumbers.includes(val)) line.serialNumbers.push(val);
+      inp.value = '';
+      render();
+    };
+  }
+  document.querySelectorAll('[data-del-serial]').forEach((b) => {
+    b.onclick = () => {
+      line.serialNumbers.splice(Number(b.dataset.delSerial), 1);
+      render();
+    };
+  });
+
+  const batchEl = document.getElementById('liBatch');
+  if (batchEl) batchEl.oninput = (e) => (line.batch = e.target.value);
+  const mrpEl = document.getElementById('liMrp');
+  if (mrpEl) mrpEl.oninput = (e) => (line.mrp = Number(e.target.value || 0));
+  const qualEl = document.getElementById('liQuality');
+  if (qualEl) qualEl.oninput = (e) => (line.quality = e.target.value);
+  const barEl = document.getElementById('liBarcode');
+  if (barEl) barEl.oninput = (e) => (line.barcode = e.target.value);
+
+  const commitLine = (addAnother) => {
+    const cleanName = String(line.name || line.searchText || '').trim();
+    if (!cleanName) {
+      alert('Select or enter an item name.');
+      return;
+    }
+    const m = calcLineMetrics(line);
+    const saved = {
+      productId: line.productId || '',
+      name: cleanName,
+      qty: Math.max(1, Number(line.qty || 1)),
+      unit: line.unit || 'Piece',
+      rate: Math.max(0, Number(line.rate || 0)),
+      taxMode: line.taxMode || 'Without Tax',
+      taxRate: Number(line.taxRate || 0),
+      taxAmount: m.taxAmount,
+      discount: Math.max(0, Number(line.discount || 0)),
+      total: m.total,
+      description: line.description || '',
+      serialNumbers: line.serialNumbers || [],
+      batch: line.batch || '',
+      mrp: Number(line.mrp || 0),
+      quality: line.quality || '',
+      barcode: line.barcode || '',
+    };
+    if (line.editIndex >= 0) {
+      draftBill.items[line.editIndex] = saved;
+    } else {
+      draftBill.items.push(saved);
+    }
+    if (addAnother) {
+      startAddLineItem(-1);
+    } else {
+      draftLine = null;
+      go(isPurchase ? 'purchaseForm' : 'saleForm');
+    }
+  };
+
+  document.getElementById('liSaveBtn').onclick = () => commitLine(false);
+  document.getElementById('liSaveNewBtn').onclick = () => commitLine(true);
+}
+
+function printTransaction(e) {
+  const party = state.parties.find((p) => p.id === e.party);
+  const items = Array.isArray(e.items) && e.items.length ? e.items : [];
+  const printArea = document.getElementById('printArea');
+  if (!printArea) return;
+
+  printArea.innerHTML =
+    '<div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #18263b;padding-bottom:10px">' +
+    '<div><h2 style="margin:0">' +
+    esc(state.shop) +
+    '</h2>' +
+    (state.phone ? '<div>Phone: ' + esc(state.phone) + '</div>' : '') +
+    (state.email ? '<div>Email: ' + esc(state.email) + '</div>' : '') +
+    '</div>' +
+    '<div style="text-align:right"><b>' +
+    esc(e.type.toUpperCase()) +
+    '</b><div>No: ' +
+    esc(e.invoiceNo || e.id.slice(0, 8).toUpperCase()) +
+    '</div><div>Date: ' +
+    esc(shortDate(e.date)) +
+    '</div></div></div>' +
+    '<div style="margin:12px 0"><b>Party:</b> ' +
+    esc(party?.name || 'Walk-in / Cash') +
+    (party?.phone ? ' · ' + esc(party.phone) : '') +
+    '</div>' +
+    (items.length
+      ? '<table><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Tax</th><th class="num">Total</th></tr></thead><tbody>' +
+        items
+          .map(
+            (it) =>
+              '<tr><td>' +
+              esc(it.name) +
+              (it.serialNumbers?.length ? '<br><small>IMEI/SN: ' + esc(it.serialNumbers.join(', ')) + '</small>' : '') +
+              '</td><td class="num">' +
+              it.qty +
+              ' ' +
+              esc(it.unit || 'Piece') +
+              '</td><td class="num">' +
+              money(it.rate) +
+              '</td><td class="num">' +
+              money(it.taxAmount || 0) +
+              '</td><td class="num">' +
+              money(it.total) +
+              '</td></tr>'
+          )
+          .join('') +
+        '</tbody></table>'
+      : '<p>' + esc(e.note) + '</p>') +
+    '<div style="margin-top:12px;text-align:right">' +
+    '<div>Total Amount: <b>' +
+    money(e.amount) +
+    '</b></div>' +
+    '<div>Paid / Received: <b>' +
+    money(e.receivedAmount ?? (e.channel === 'Credit' ? 0 : e.amount)) +
+    '</b></div>' +
+    '<div>Balance Due: <b>' +
+    money(e.balanceDue ?? 0) +
+    '</b></div></div>' +
+    (e.terms ? '<div style="margin-top:16px;font-size:12px"><b>Terms:</b> ' + esc(e.terms) + '</div>' : '');
+
+  if (typeof window.print === 'function') window.print();
+}
+
+async function shareTransaction(e) {
+  const party = state.parties.find((p) => p.id === e.party)?.name || 'Walk-in / Cash';
+  const text =
+    `${state.shop}\n` +
+    `${e.type} #${e.invoiceNo || e.id.slice(0, 8).toUpperCase()}\n` +
+    `Date: ${shortDate(e.date)}\n` +
+    `Party: ${party}\n` +
+    `Total: ${money(e.amount)}\n` +
+    `Balance Due: ${money(e.balanceDue || 0)}\n` +
+    (e.note ? `Details: ${e.note}` : '');
+
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: `${state.shop} - ${e.type}`, text });
+      return;
+    } catch {}
+  }
+  download(
+    `receipt-${e.invoiceNo || e.id.slice(0, 8)}.txt`,
+    text,
+    'text/plain;charset=utf-8'
+  );
+}
+
+function exportExcelCsv(filename, rowsList) {
+  const content = '\uFEFF' + csv(rowsList);
+  download(filename, content, 'text/csv;charset=utf-8');
+}

@@ -85,6 +85,8 @@ function makeDomMock() {
       'fields',
       'modalActions',
       'modalSave',
+      'sheetHost',
+      'printArea',
     ].map((k) => [k, makeEl(k)])
   );
 
@@ -171,7 +173,7 @@ test('PWA manifest, 192x192 & 512x512 icons, no-store headers, and safe service 
   assert.match(authMeRes.headers.get('cache-control') || '', /no-store/i);
 
   // Confirm no placeholder= attributes remain in any frontend file
-  const files = ['index.html', 'app.js', 'reports.js', 'shop.js'];
+  const files = ['index.html', 'app.js', 'billing.js', 'reports.js', 'shop.js'];
   for (const f of files) {
     const src = await fs.readFile(path.join(PUBLIC_DIR, f), 'utf8');
     assert.ok(!/placeholder\s*=/i.test(src), `Found placeholder attribute in ${f}`);
@@ -189,8 +191,9 @@ test('UI renders explicit loading, error+retry, honest empty states, and clears 
   });
   const cookie = loginRes.headers.get('set-cookie').split(';')[0];
 
-  const [appJs, reportsJs, shopJs] = await Promise.all([
+  const [appJs, billingJs, reportsJs, shopJs] = await Promise.all([
     fs.readFile(path.join(PUBLIC_DIR, 'app.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'billing.js'), 'utf8'),
     fs.readFile(path.join(PUBLIC_DIR, 'reports.js'), 'utf8'),
     fs.readFile(path.join(PUBLIC_DIR, 'shop.js'), 'utf8'),
   ]);
@@ -244,6 +247,7 @@ test('UI renders explicit loading, error+retry, honest empty states, and clears 
     };
     vm.createContext(ctx);
     vm.runInContext(appJs, ctx);
+    vm.runInContext(billingJs, ctx);
     vm.runInContext(reportsJs, ctx);
     vm.runInContext(shopJs, ctx);
     await vm.runInContext('boot()', ctx);
@@ -295,6 +299,7 @@ test('UI renders explicit loading, error+retry, honest empty states, and clears 
     };
     vm.createContext(ctx);
     vm.runInContext(appJs, ctx);
+    vm.runInContext(billingJs, ctx);
     vm.runInContext(reportsJs, ctx);
     vm.runInContext(shopJs, ctx);
     await vm.runInContext('boot()', ctx);

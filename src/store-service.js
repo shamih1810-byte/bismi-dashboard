@@ -7,8 +7,35 @@ export class HttpError extends Error {
   }
 }
 
-const VALID_ENTRY_TYPES = new Set(['Sale', 'Purchase', 'Expense', 'Take Payment', 'Pay Party']);
-const VALID_CHANNELS = new Set(['Cash', 'Bank', 'Credit']);
+const VALID_ENTRY_TYPES = new Set([
+  'Sale',
+  'Sale Order',
+  'Credit Note',
+  'Purchase',
+  'Purchase Order',
+  'Debit Note',
+  'Expense',
+  'Take Payment',
+  'Pay Party',
+]);
+const TRADE_TYPES = new Set([
+  'Sale',
+  'Sale Order',
+  'Credit Note',
+  'Purchase',
+  'Purchase Order',
+  'Debit Note',
+]);
+const VALID_CHANNELS = new Set([
+  'Cash',
+  'Bank',
+  'Credit',
+  'UPI',
+  'Card',
+  'Cheque',
+  'Multiple',
+  'Partial',
+]);
 const ID_PATTERN = /^[\w-]+$/;
 
 function round2(n) {
@@ -28,6 +55,38 @@ function isValidPhoto(photo) {
   return /^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(photo);
 }
 
+function normalizeAttachments(list) {
+  if (!Array.isArray(list)) return [];
+  if (list.length > 5) {
+    throw new HttpError(400, 'Maximum 5 attachments allowed per transaction.');
+  }
+  return list.map((a) => {
+    if (!a || typeof a !== 'object') throw new HttpError(400, 'Invalid attachment.');
+    const name = String(a.name || 'file').slice(0, 120);
+    const type = String(a.type || 'application/octet-stream').slice(0, 80);
+    const data = String(a.data || '');
+    if (data.length > 1_500_000) {
+      throw new HttpError(400, `Attachment "${name}" exceeds 1 MB limit.`);
+    }
+    if (data && !/^data:[a-z0-9/+.-]+;base64,[A-Za-z0-9+/=]+$/i.test(data)) {
+      throw new HttpError(400, `Attachment "${name}" has an invalid format.`);
+    }
+    return { name, type, size: Number(a.size || 0), data };
+  });
+}
+
+function parseJsonField(val, fallback) {
+  if (val === null || val === undefined) return fallback;
+  if (typeof val === 'string') {
+    try {
+      return JSON.parse(val);
+    } catch {
+      return fallback;
+    }
+  }
+  return val;
+}
+
 function mapProduct(row) {
   return {
     id: row.id,
@@ -45,6 +104,9 @@ function mapProduct(row) {
     serial: row.serial,
     basis: row.basis,
     photo: row.photo,
+    mrp: Number(row.mrp ?? 0),
+    quality: row.quality || '',
+    customFields: parseJsonField(row.custom_fields, {}),
   };
 }
 
@@ -58,6 +120,9 @@ function mapParty(row, includeBalance = true) {
   };
   if (includeBalance) {
     base.balance = Number(row.balance);
+    base.group = row.party_group || 'General';
+    base.email = row.email || '';
+    base.address = row.address || '';
   }
   return base;
 }
@@ -81,6 +146,21 @@ function mapEntry(row, includeDetails = false) {
       row.unit_rate !== null && row.unit_rate !== undefined ? Number(row.unit_rate) : null;
     entry.unitCost =
       row.unit_cost !== null && row.unit_cost !== undefined ? Number(row.unit_cost) : null;
+    entry.invoiceNo = row.invoice_no || '';
+    entry.paymentType = row.payment_type || row.channel || 'Cash';
+    entry.receivedAmount = Number(row.received_amount ?? (row.channel === 'Credit' ? 0 : row.amount));
+    entry.balanceDue = Number(row.balance_due ?? (row.channel === 'Credit' ? row.amount : 0));
+    entry.discountTotal = Number(row.discount_total ?? 0);
+    entry.taxTotal = Number(row.tax_total ?? 0);
+    entry.subtotal = Number(row.subtotal ?? row.amount);
+    entry.totalQty = Number(row.total_qty ?? row.qty ?? 0);
+    entry.stateOfSupply = row.state_of_supply || '';
+    entry.terms = row.terms || '';
+    entry.payments = parseJsonField(row.payments_json, []);
+    entry.items = parseJsonField(row.items_json, []);
+    entry.attachments = parseJsonField(row.attachments_json, []);
+    entry.cashDelta = Number(row.cash_delta ?? 0);
+    entry.bankDelta = Number(row.bank_delta ?? 0);
   }
   return entry;
 }
@@ -93,8 +173,13 @@ function mapLog(row) {
     change: Number(row.change),
     date: Number(row.log_date),
   };
-  if (row.entry_id) {
-    item.entry = row.entry_id;
+  if (row.entry_id) item.entry = row.entry_id;
+  if (row.reason) item.reason = row.reason;
+  if (row.unit_price !== undefined && row.unit_price !== null) {
+    item.unitPrice = Number(row.unit_price);
+  }
+  if (row.total_amount !== undefined && row.total_amount !== null) {
+    item.totalAmount = Number(row.total_amount);
   }
   return item;
 }
@@ -102,7 +187,11 @@ function mapLog(row) {
 function computeReports({ products, parties, entries, accounts }) {
   const totals = {
     Sale: 0,
+    'Sale Order': 0,
+    'Credit Note': 0,
     Purchase: 0,
+    'Purchase Order': 0,
+    'Debit Note': 0,
     Expense: 0,
     'Take Payment': 0,
     'Pay Party': 0,
@@ -131,7 +220,7 @@ export async function getStoreState(db) {
   const [settingsRes, accountsRes, productsRes, partiesRes, entriesRes, logsRes] =
     await Promise.all([
       db.query(
-        'SELECT shop_name, email, phone, reports_tutorial_dismissed FROM store_settings WHERE id = 1'
+        'SELECT shop_name, email, phone, reports_tutorial_dismissed, next_invoice_seq, next_bill_seq, default_state, item_field_config FROM store_settings WHERE id = 1'
       ),
       db.query('SELECT id, balance FROM accounts'),
       db.query('SELECT * FROM products ORDER BY sort_order ASC, created_at ASC'),
@@ -145,6 +234,16 @@ export async function getStoreState(db) {
   const email = settings.email || '';
   const phone = settings.phone || '';
   const reportsTutorialDismissed = Boolean(settings.reports_tutorial_dismissed);
+  const nextInvoiceSeq = Number(settings.next_invoice_seq || 1);
+  const nextBillSeq = Number(settings.next_bill_seq || 1);
+  const defaultState = settings.default_state || '';
+  const itemFieldConfig = parseJsonField(settings.item_field_config, {
+    batch: true,
+    serial: true,
+    mrp: true,
+    quality: true,
+  });
+
   const accounts = { Cash: 0, Bank: 0 };
   for (const row of accountsRes.rows) {
     accounts[row.id] = Number(row.balance);
@@ -159,6 +258,10 @@ export async function getStoreState(db) {
     email,
     phone,
     reportsTutorialDismissed,
+    nextInvoiceSeq,
+    nextBillSeq,
+    defaultState,
+    itemFieldConfig,
     products,
     log,
     parties,
@@ -179,7 +282,13 @@ export async function exportBackup(db) {
 
   return {
     shop: settingsRes.rows[0]?.shop_name || 'Bismillah Mobiles',
-    products: productsRes.rows.map(mapProduct),
+    products: productsRes.rows.map((r) => {
+      const p = mapProduct(r);
+      delete p.mrp;
+      delete p.quality;
+      delete p.customFields;
+      return p;
+    }),
     log: logsRes.rows.map(mapLog),
     parties: partiesRes.rows.map((r) => mapParty(r, false)),
     entries: entriesRes.rows.map((r) => mapEntry(r, false)),
@@ -188,13 +297,15 @@ export async function exportBackup(db) {
 
 export async function updateSettings(db, input = {}) {
   const curRes = await db.query(
-    'SELECT shop_name, email, phone, reports_tutorial_dismissed FROM store_settings WHERE id = 1'
+    'SELECT shop_name, email, phone, reports_tutorial_dismissed, default_state, item_field_config FROM store_settings WHERE id = 1'
   );
   const cur = curRes.rows[0] || {
     shop_name: 'Bismillah Mobiles',
     email: '',
     phone: '',
     reports_tutorial_dismissed: false,
+    default_state: '',
+    item_field_config: { batch: true, serial: true, mrp: true, quality: true },
   };
 
   const shop =
@@ -213,16 +324,33 @@ export async function updateSettings(db, input = {}) {
       ? Boolean(input.reportsTutorialDismissed)
       : Boolean(cur.reports_tutorial_dismissed);
 
+  const defaultState =
+    input.defaultState !== undefined
+      ? String(input.defaultState ?? '').trim()
+      : cur.default_state || '';
+
+  const itemFieldConfig =
+    input.itemFieldConfig !== undefined && typeof input.itemFieldConfig === 'object'
+      ? input.itemFieldConfig
+      : parseJsonField(cur.item_field_config, {
+          batch: true,
+          serial: true,
+          mrp: true,
+          quality: true,
+        });
+
   await db.query(
-    `INSERT INTO store_settings (id, shop_name, email, phone, reports_tutorial_dismissed, updated_at)
-     VALUES (1, $1, $2, $3, $4, NOW())
+    `INSERT INTO store_settings (id, shop_name, email, phone, reports_tutorial_dismissed, default_state, item_field_config, updated_at)
+     VALUES (1, $1, $2, $3, $4, $5, $6::jsonb, NOW())
      ON CONFLICT (id) DO UPDATE SET
        shop_name = EXCLUDED.shop_name,
        email = EXCLUDED.email,
        phone = EXCLUDED.phone,
        reports_tutorial_dismissed = EXCLUDED.reports_tutorial_dismissed,
+       default_state = EXCLUDED.default_state,
+       item_field_config = EXCLUDED.item_field_config,
        updated_at = NOW()`,
-    [shop, email, phone, dismissed]
+    [shop, email, phone, dismissed, defaultState, JSON.stringify(itemFieldConfig)]
   );
   return getStoreState(db);
 }
@@ -243,6 +371,10 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
   const serial = String(input.serial ?? '').trim();
   const basis = input.basis === 'With tax' ? 'With tax' : 'Without tax';
   const photo = String(input.photo ?? '');
+  const mrp = Number(input.mrp ?? 0);
+  const quality = String(input.quality ?? '').trim();
+  const customFields =
+    input.customFields && typeof input.customFields === 'object' ? input.customFields : {};
 
   const sale = Number(input.sale ?? 0);
   const cost = Number(input.cost ?? 0);
@@ -251,6 +383,7 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
   if (name.length > 150) throw new HttpError(400, 'Item name must be 150 characters or fewer.');
   if (!Number.isFinite(sale) || sale < 0) throw new HttpError(400, 'Enter a valid sale price.');
   if (!Number.isFinite(cost) || cost < 0) throw new HttpError(400, 'Enter a valid purchase price.');
+  if (!Number.isFinite(mrp) || mrp < 0) throw new HttpError(400, 'Enter a valid MRP.');
   if (!isValidPhoto(photo)) {
     throw new HttpError(400, 'Photo must be a valid JPEG, PNG, WEBP, or GIF under 700 KB.');
   }
@@ -274,7 +407,8 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
         `UPDATE products
          SET name = $2, code = $3, category = $4, description = $5,
              sale = $6, cost = $7, kind = $8, unit = $9, hsn = $10,
-             batch = $11, serial = $12, basis = $13, photo = $14, updated_at = NOW()
+             batch = $11, serial = $12, basis = $13, photo = $14,
+             mrp = $15, quality = $16, custom_fields = $17::jsonb, updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
         [
@@ -292,21 +426,24 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
           serial,
           basis,
           photo,
+          round2(mrp),
+          quality,
+          JSON.stringify(customFields),
         ]
       );
       return mapProduct(res.rows[0]);
     }
 
     const qty = Number(input.qty ?? 0);
-    if (!Number.isInteger(qty) || qty < 0) {
-      throw new HttpError(400, 'Opening stock must be a whole number 0 or greater.');
+    if (!Number.isInteger(qty)) {
+      throw new HttpError(400, 'Opening stock must be a whole number.');
     }
 
     const id = input.id && ID_PATTERN.test(input.id) ? input.id : crypto.randomUUID();
     const res = await tx.query(
       `INSERT INTO products
-       (id, name, code, category, description, sale, cost, qty, kind, unit, hsn, batch, serial, basis, photo)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+       (id, name, code, category, description, sale, cost, qty, kind, unit, hsn, batch, serial, basis, photo, mrp, quality, custom_fields)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb)
        RETURNING *`,
       [
         id,
@@ -324,14 +461,17 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
         serial,
         basis,
         photo,
+        round2(mrp),
+        quality,
+        JSON.stringify(customFields),
       ]
     );
 
-    if (qty > 0) {
+    if (qty !== 0) {
       await tx.query(
-        `INSERT INTO stock_logs (product_id, product_name, type, change, log_date)
-         VALUES ($1, $2, 'Opening stock', $3, $4)`,
-        [id, name, qty, Date.now()]
+        `INSERT INTO stock_logs (product_id, product_name, type, change, log_date, unit_price, total_amount, reason)
+         VALUES ($1, $2, 'Opening stock', $3, $4, $5, $6, 'Opening stock')`,
+        [id, name, qty, Date.now(), round2(cost), round2(Math.abs(qty) * cost)]
       );
     }
 
@@ -340,21 +480,34 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
 }
 
 export async function adjustProductStock(db, productId, input) {
-  const type = input.type;
+  const rawType = String(input.type || '');
   const qty = Number(input.qty);
-  if (type !== 'Purchase' && type !== 'Sale') {
-    throw new HttpError(400, 'Stock adjustment type must be Purchase or Sale.');
+  if (!['Purchase', 'Sale', 'Increase', 'Decrease'].includes(rawType)) {
+    throw new HttpError(400, 'Stock adjustment type must be Increase, Decrease, Purchase, or Sale.');
   }
   if (!Number.isInteger(qty) || qty < 1) {
     throw new HttpError(400, 'Quantity must be a positive whole number.');
   }
-  const change = type === 'Sale' ? -qty : qty;
+  const isDecrease = rawType === 'Sale' || rawType === 'Decrease';
+  const change = isDecrease ? -qty : qty;
+  const labelType =
+    rawType === 'Increase'
+      ? 'Stock Increase'
+      : rawType === 'Decrease'
+      ? 'Stock Decrease'
+      : rawType;
+  const reason = String(input.reason ?? '').trim();
+  const dateStr = String(input.date || '');
+  const logDate = /^\d{4}-\d{2}-\d{2}$/.test(dateStr)
+    ? new Date(`${dateStr}T12:00:00`).getTime()
+    : Date.now();
 
   return db.withTransaction(async (tx) => {
     const res = await tx.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [productId]);
     if (!res.rows.length) throw new HttpError(404, 'Item not found.');
     const product = res.rows[0];
-    if (Number(product.qty) + change < 0) {
+
+    if (rawType === 'Sale' && !input.allowNegative && Number(product.qty) + change < 0) {
       throw new HttpError(400, 'Quantity exceeds available stock.');
     }
 
@@ -362,10 +515,12 @@ export async function adjustProductStock(db, productId, input) {
       'UPDATE products SET qty = qty + $1, updated_at = NOW() WHERE id = $2 RETURNING *',
       [change, productId]
     );
+    const unitPrice = round2(isDecrease ? product.sale : product.cost);
+    const totalAmount = round2(qty * unitPrice);
     await tx.query(
-      `INSERT INTO stock_logs (product_id, product_name, type, change, log_date)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [productId, product.name, type, change, Date.now()]
+      `INSERT INTO stock_logs (product_id, product_name, type, change, log_date, reason, unit_price, total_amount)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [productId, product.name, labelType, change, logDate, reason, unitPrice, totalAmount]
     );
     return mapProduct(updated.rows[0]);
   });
@@ -375,6 +530,9 @@ export async function createOrUpdateParty(db, input, existingId = null) {
   const name = String(input.name ?? '').trim();
   const phone = String(input.phone ?? '').trim();
   const open = round2(input.open ?? 0);
+  const group = String(input.group ?? 'General').trim() || 'General';
+  const email = String(input.email ?? '').trim();
+  const address = String(input.address ?? '').trim();
 
   if (!name) throw new HttpError(400, 'Enter a party name.');
   if (!Number.isFinite(open)) throw new HttpError(400, 'Enter a valid opening balance.');
@@ -388,10 +546,11 @@ export async function createOrUpdateParty(db, input, existingId = null) {
 
       const res = await tx.query(
         `UPDATE parties
-         SET name = $2, phone = $3, open_balance = $4, balance = balance + $5, updated_at = NOW()
+         SET name = $2, phone = $3, open_balance = $4, balance = balance + $5,
+             party_group = $6, email = $7, address = $8, updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
-        [existingId, name, phone, open, deltaOpen]
+        [existingId, name, phone, open, deltaOpen, group, email, address]
       );
       return mapParty(res.rows[0], true);
     }
@@ -399,33 +558,242 @@ export async function createOrUpdateParty(db, input, existingId = null) {
     const id = input.id && ID_PATTERN.test(input.id) ? input.id : crypto.randomUUID();
     const date = String(input.date || todayIso());
     const res = await tx.query(
-      `INSERT INTO parties (id, name, phone, open_balance, balance, date)
-       VALUES ($1, $2, $3, $4, $4, $5)
+      `INSERT INTO parties (id, name, phone, open_balance, balance, date, party_group, email, address)
+       VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8)
        RETURNING *`,
-      [id, name, phone, open, date]
+      [id, name, phone, open, date, group, email, address]
     );
     return mapParty(res.rows[0], true);
   });
 }
 
-export async function recordTransaction(db, input) {
+function getStockDirection(type) {
+  if (type === 'Sale' || type === 'Debit Note') return -1;
+  if (type === 'Purchase' || type === 'Credit Note') return 1;
+  return 0;
+}
+
+function getCashSign(type) {
+  if (type === 'Sale' || type === 'Sale Order' || type === 'Take Payment' || type === 'Debit Note') {
+    return 1;
+  }
+  return -1;
+}
+
+function normalizeLineItems(input, isTrade) {
+  if (Array.isArray(input.items) && input.items.length > 0) {
+    return input.items.map((raw) => {
+      const qty = Number(raw.qty);
+      const rate = Number(raw.rate);
+      if (!Number.isInteger(qty) || qty < 1) {
+        throw new HttpError(400, 'Each item quantity must be a positive whole number.');
+      }
+      if (!Number.isFinite(rate) || rate < 0) {
+        throw new HttpError(400, 'Each item rate must be 0 or greater.');
+      }
+      const taxMode = raw.taxMode === 'With Tax' ? 'With Tax' : 'Without Tax';
+      const taxRate = Number(raw.taxRate ?? 0);
+      const discount = Number(raw.discount ?? 0);
+      if (!Number.isFinite(taxRate) || taxRate < 0 || taxRate > 100) {
+        throw new HttpError(400, 'Tax rate must be between 0 and 100.');
+      }
+      if (!Number.isFinite(discount) || discount < 0) {
+        throw new HttpError(400, 'Item discount cannot be negative.');
+      }
+      const base = round2(qty * rate);
+      const afterDisc = Math.max(0, round2(base - discount));
+      const taxAmount =
+        taxMode === 'With Tax'
+          ? round2(afterDisc - afterDisc / (1 + taxRate / 100))
+          : round2((afterDisc * taxRate) / 100);
+      const lineTotal = taxMode === 'With Tax' ? afterDisc : round2(afterDisc + taxAmount);
+
+      const serialNumbers = Array.isArray(raw.serialNumbers)
+        ? raw.serialNumbers.map((s) => String(s).trim()).filter(Boolean)
+        : typeof raw.serialNumbers === 'string'
+        ? raw.serialNumbers
+            .split(/[\n,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
+      return {
+        productId: String(raw.productId || raw.id || '').trim(),
+        name: String(raw.name || '').trim(),
+        qty,
+        unit: String(raw.unit || 'Piece').trim() || 'Piece',
+        rate: round2(rate),
+        taxMode,
+        taxRate: round2(taxRate),
+        taxAmount,
+        discount: round2(discount),
+        total: lineTotal,
+        description: String(raw.description || '').trim(),
+        serialNumbers,
+        batch: String(raw.batch || '').trim(),
+        mrp: round2(Number(raw.mrp || 0)),
+        quality: String(raw.quality || '').trim(),
+        barcode: String(raw.barcode || '').trim(),
+      };
+    });
+  }
+
+  if (isTrade) {
+    const qty = Number(input.qty);
+    const rate = Number(input.rate);
+    if (!input.item) throw new HttpError(400, 'Select an item.');
+    if (!Number.isInteger(qty) || qty < 1) {
+      throw new HttpError(400, 'Quantity must be a positive whole number.');
+    }
+    if (!Number.isFinite(rate) || rate < 0) {
+      throw new HttpError(400, 'Unit price must be 0 or greater.');
+    }
+    const lineTotal = round2(qty * rate);
+    return [
+      {
+        productId: String(input.item),
+        name: '',
+        qty,
+        unit: 'Piece',
+        rate: round2(rate),
+        taxMode: 'Without Tax',
+        taxRate: 0,
+        taxAmount: 0,
+        discount: 0,
+        total: lineTotal,
+        description: '',
+        serialNumbers: [],
+        batch: '',
+        mrp: 0,
+        quality: '',
+        barcode: '',
+      },
+    ];
+  }
+
+  return [];
+}
+
+function normalizePayments(input, amount, isTrade) {
+  if (Array.isArray(input.payments) && input.payments.length > 0) {
+    const clean = input.payments
+      .map((p) => {
+        const amt = round2(Number(p.amount ?? 0));
+        if (!Number.isFinite(amt) || amt < 0) {
+          throw new HttpError(400, 'Payment amount cannot be negative.');
+        }
+        const method = String(p.method || 'Cash').trim() || 'Cash';
+        const account = method === 'Cash' ? 'Cash' : 'Bank';
+        return {
+          method,
+          account,
+          amount: amt,
+          reference: String(p.reference || '').trim(),
+        };
+      })
+      .filter((p) => p.amount > 0);
+    const paidAmt = round2(clean.reduce((s, p) => s + p.amount, 0));
+    if (paidAmt > amount + 0.01) {
+      throw new HttpError(400, 'Paid/received amount cannot exceed the total bill amount.');
+    }
+    return { payments: clean, paidAmt };
+  }
+
+  if (input.receivedAmount !== undefined || input.paidAmount !== undefined) {
+    const paidAmt = round2(Number(input.receivedAmount ?? input.paidAmount ?? 0));
+    if (!Number.isFinite(paidAmt) || paidAmt < 0) {
+      throw new HttpError(400, 'Paid/received amount cannot be negative.');
+    }
+    if (paidAmt > amount + 0.01) {
+      throw new HttpError(400, 'Paid/received amount cannot exceed the total bill amount.');
+    }
+    if (paidAmt === 0) return { payments: [], paidAmt: 0 };
+    const method =
+      String(input.paymentMethod || (input.channel && input.channel !== 'Credit' ? input.channel : 'Cash')).trim() ||
+      'Cash';
+    const account = method === 'Cash' ? 'Cash' : 'Bank';
+    return {
+      payments: [{ method, account, amount: paidAmt, reference: '' }],
+      paidAmt,
+    };
+  }
+
+  const channel = String(input.channel ?? 'Cash');
+  if (channel === 'Credit') {
+    return { payments: [], paidAmt: 0 };
+  }
+  const account = channel === 'Cash' ? 'Cash' : 'Bank';
+  return {
+    payments: isTrade || amount > 0 ? [{ method: channel, account, amount, reference: '' }] : [],
+    paidAmt: amount,
+  };
+}
+
+async function reverseEntryEffects(tx, oldEntry) {
+  const oldItemsRes = await tx.query('SELECT * FROM entry_items WHERE entry_id = $1', [oldEntry.id]);
+  const oldItems = oldItemsRes.rows;
+  const oldStockDir = getStockDirection(oldEntry.type);
+
+  if (oldStockDir !== 0) {
+    const byProd = new Map();
+    if (oldItems.length > 0) {
+      for (const it of oldItems) {
+        if (!it.product_id) continue;
+        byProd.set(it.product_id, (byProd.get(it.product_id) || 0) + Number(it.qty || 0));
+      }
+    } else if (oldEntry.product_id && oldEntry.qty) {
+      byProd.set(oldEntry.product_id, Number(oldEntry.qty));
+    }
+
+    for (const [prodId, q] of byProd.entries()) {
+      const reverseDelta = -oldStockDir * q;
+      await tx.query('UPDATE products SET qty = qty + $1, updated_at = NOW() WHERE id = $2', [
+        reverseDelta,
+        prodId,
+      ]);
+    }
+  }
+
+  await tx.query('DELETE FROM stock_logs WHERE entry_id = $1', [oldEntry.id]);
+
+  if (oldEntry.party_id && Number(oldEntry.due || 0) !== 0) {
+    await tx.query('UPDATE parties SET balance = balance - $1, updated_at = NOW() WHERE id = $2', [
+      Number(oldEntry.due),
+      oldEntry.party_id,
+    ]);
+  }
+
+  let oldCashDelta = Number(oldEntry.cash_delta || 0);
+  let oldBankDelta = Number(oldEntry.bank_delta || 0);
+  if (oldCashDelta === 0 && oldBankDelta === 0 && Number(oldEntry.cash || 0) !== 0) {
+    if (oldEntry.channel === 'Cash') oldCashDelta = Number(oldEntry.cash);
+    else if (oldEntry.channel === 'Bank') oldBankDelta = Number(oldEntry.cash);
+  }
+
+  if (oldCashDelta !== 0) {
+    await tx.query('UPDATE accounts SET balance = balance - $1, updated_at = NOW() WHERE id = $2', [
+      oldCashDelta,
+      'Cash',
+    ]);
+  }
+  if (oldBankDelta !== 0) {
+    await tx.query('UPDATE accounts SET balance = balance - $1, updated_at = NOW() WHERE id = $2', [
+      oldBankDelta,
+      'Bank',
+    ]);
+  }
+}
+
+async function applyTransactionInsideTx(tx, input, targetId = null, existingInvoiceNo = '') {
   const type = String(input.type ?? '');
   if (!VALID_ENTRY_TYPES.has(type)) {
     throw new HttpError(400, 'Invalid transaction type.');
   }
 
-  const trade = type === 'Sale' || type === 'Purchase';
+  const isTrade = TRADE_TYPES.has(type);
+  const isOrder = type === 'Sale Order' || type === 'Purchase Order';
   const expense = type === 'Expense';
-  const payment = !expense && !trade;
-
-  const channel = String(input.channel ?? '');
-  if (!VALID_CHANNELS.has(channel)) {
-    throw new HttpError(400, 'Invalid account channel.');
-  }
-  const credit = channel === 'Credit';
-  if (credit && !trade) {
-    throw new HttpError(400, 'Only Sale and Purchase can be on credit.');
-  }
+  const payment = type === 'Take Payment' || type === 'Pay Party';
 
   const date = String(input.date || todayIso());
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
@@ -433,9 +801,6 @@ export async function recordTransaction(db, input) {
   }
 
   const partyId = expense ? '' : String(input.party ?? '').trim();
-  if (credit && !partyId) {
-    throw new HttpError(400, 'Select a party for a credit transaction.');
-  }
   if (payment && !partyId) {
     throw new HttpError(400, 'Select a party for this payment.');
   }
@@ -445,113 +810,365 @@ export async function recordTransaction(db, input) {
     throw new HttpError(400, 'Enter an expense category or description.');
   }
 
-  let qty = null;
-  let rate = null;
+  const items = normalizeLineItems(input, isTrade);
+
+  let subtotal = 0;
+  let taxTotal = 0;
+  let itemDiscountTotal = 0;
+  let totalQty = 0;
   let amount = 0;
 
-  if (trade) {
-    qty = Number(input.qty);
-    rate = Number(input.rate);
-    if (!input.item) throw new HttpError(400, 'Select an item.');
-    if (!Number.isInteger(qty) || qty < 1) {
-      throw new HttpError(400, 'Quantity must be a positive whole number.');
+  if (isTrade) {
+    for (const it of items) {
+      subtotal = round2(subtotal + it.qty * it.rate);
+      taxTotal = round2(taxTotal + it.taxAmount);
+      itemDiscountTotal = round2(itemDiscountTotal + it.discount);
+      totalQty += it.qty;
+      amount = round2(amount + it.total);
     }
-    if (!Number.isFinite(rate) || rate < 0) {
-      throw new HttpError(400, 'Unit price must be 0 or greater.');
+    const extraDiscount = round2(Number(input.discountTotal ?? 0));
+    if (!Number.isFinite(extraDiscount) || extraDiscount < 0) {
+      throw new HttpError(400, 'Discount cannot be negative.');
     }
-    amount = round2(qty * rate);
+    var discountTotal = round2(itemDiscountTotal + extraDiscount);
+    amount = Math.max(0, round2(amount - extraDiscount));
   } else {
     amount = round2(input.amount);
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new HttpError(400, 'Amount must be greater than 0.');
     }
+    subtotal = amount;
+    var discountTotal = 0;
   }
 
-  const direction = type === 'Sale' || type === 'Take Payment' ? 1 : -1;
-  const due = credit ? round2(direction * amount) : payment ? round2(-direction * amount) : 0;
-  const cash = credit ? 0 : round2(direction * amount);
+  const { payments, paidAmt } = normalizePayments(input, amount, isTrade);
+  const balanceDue = isTrade && !isOrder ? round2(amount - paidAmt) : 0;
 
-  return db.withTransaction(async (tx) => {
-    let product = null;
-    let stockChange = 0;
+  if ((balanceDue > 0 || input.channel === 'Credit') && !partyId && isTrade) {
+    throw new HttpError(400, 'Select a party for a credit or partial-payment transaction.');
+  }
 
-    if (trade) {
-      const prodRes = await tx.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [
-        input.item,
-      ]);
+  let channel = String(input.channel ?? '');
+  if (!VALID_CHANNELS.has(channel)) {
+    if (paidAmt === 0) channel = 'Credit';
+    else if (payments.length > 1) channel = 'Multiple';
+    else if (balanceDue > 0) channel = 'Partial';
+    else channel = payments[0]?.account || 'Cash';
+  }
+  if (channel === 'Credit' && !isTrade) {
+    throw new HttpError(400, 'Only Sale, Purchase, Orders, and Notes can be on credit.');
+  }
+
+  const cashIn = round2(
+    payments.filter((p) => p.account === 'Cash').reduce((s, p) => s + p.amount, 0)
+  );
+  const bankIn = round2(
+    payments.filter((p) => p.account === 'Bank').reduce((s, p) => s + p.amount, 0)
+  );
+  const cashSign = getCashSign(type);
+  const cashDelta = round2(cashSign * cashIn);
+  const bankDelta = round2(cashSign * bankIn);
+  const cash = round2(cashDelta + bankDelta);
+
+  let due = 0;
+  if (type === 'Sale') due = balanceDue;
+  else if (type === 'Purchase') due = round2(-balanceDue);
+  else if (type === 'Credit Note') due = round2(-balanceDue);
+  else if (type === 'Debit Note') due = balanceDue;
+  else if (type === 'Sale Order') due = round2(-paidAmt);
+  else if (type === 'Purchase Order') due = paidAmt;
+  else if (type === 'Take Payment') due = round2(-amount);
+  else if (type === 'Pay Party') due = amount;
+
+  const stockDir = getStockDirection(type);
+  const productMap = new Map();
+
+  if (isTrade) {
+    const qtyByProd = new Map();
+    for (const it of items) {
+      if (it.productId) {
+        qtyByProd.set(it.productId, (qtyByProd.get(it.productId) || 0) + it.qty);
+      }
+    }
+    for (const [prodId, neededQty] of qtyByProd.entries()) {
+      const prodRes = await tx.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [prodId]);
       if (!prodRes.rows.length) {
         throw new HttpError(404, 'Selected item was not found.');
       }
-      product = prodRes.rows[0];
-      stockChange = type === 'Sale' ? -qty : qty;
-      if (Number(product.qty) + stockChange < 0) {
-        throw new HttpError(400, 'Quantity exceeds available stock.');
+      const prod = prodRes.rows[0];
+      const delta = stockDir * neededQty;
+      if (stockDir < 0 && !input.allowNegative && Number(prod.qty) + delta < 0) {
+        throw new HttpError(400, `Quantity exceeds available stock for ${prod.name}.`);
       }
-      await tx.query(
-        'UPDATE products SET qty = qty + $1, updated_at = NOW() WHERE id = $2',
-        [stockChange, product.id]
-      );
+      productMap.set(prodId, prod);
     }
 
-    if (partyId) {
-      const partyRes = await tx.query('SELECT id FROM parties WHERE id = $1 FOR UPDATE', [partyId]);
-      if (!partyRes.rows.length) {
-        throw new HttpError(404, 'Selected party was not found.');
-      }
-      if (due !== 0) {
-        await tx.query(
-          'UPDATE parties SET balance = balance + $1, updated_at = NOW() WHERE id = $2',
-          [due, partyId]
-        );
+    if (stockDir !== 0) {
+      for (const [prodId, neededQty] of qtyByProd.entries()) {
+        await tx.query('UPDATE products SET qty = qty + $1, updated_at = NOW() WHERE id = $2', [
+          stockDir * neededQty,
+          prodId,
+        ]);
       }
     }
+  }
 
-    if (cash !== 0) {
-      await tx.query(
-        `INSERT INTO accounts (id, balance, updated_at)
-         VALUES ($1, $2, NOW())
-         ON CONFLICT (id) DO UPDATE SET balance = accounts.balance + EXCLUDED.balance, updated_at = NOW()`,
-        [channel, cash]
-      );
+  if (partyId) {
+    const partyRes = await tx.query('SELECT id FROM parties WHERE id = $1 FOR UPDATE', [partyId]);
+    if (!partyRes.rows.length) {
+      throw new HttpError(404, 'Selected party was not found.');
     }
+    if (due !== 0) {
+      await tx.query('UPDATE parties SET balance = balance + $1, updated_at = NOW() WHERE id = $2', [
+        due,
+        partyId,
+      ]);
+    }
+  }
 
-    const entryId = crypto.randomUUID();
-    const note = [trade ? `${product.name} × ${qty}` : '', rawNote].filter(Boolean).join(' · ');
+  if (cashDelta !== 0) {
+    await tx.query(
+      `INSERT INTO accounts (id, balance, updated_at)
+       VALUES ('Cash', $1, NOW())
+       ON CONFLICT (id) DO UPDATE SET balance = accounts.balance + EXCLUDED.balance, updated_at = NOW()`,
+      [cashDelta]
+    );
+  }
+  if (bankDelta !== 0) {
+    await tx.query(
+      `INSERT INTO accounts (id, balance, updated_at)
+       VALUES ('Bank', $1, NOW())
+       ON CONFLICT (id) DO UPDATE SET balance = accounts.balance + EXCLUDED.balance, updated_at = NOW()`,
+      [bankDelta]
+    );
+  }
+
+  let invoiceNo = String(input.invoiceNo ?? existingInvoiceNo ?? '').trim();
+  if (!invoiceNo && isTrade) {
+    const isSaleFamily = ['Sale', 'Sale Order', 'Credit Note'].includes(type);
+    const col = isSaleFamily ? 'next_invoice_seq' : 'next_bill_seq';
+    const prefix =
+      type === 'Sale'
+        ? 'INV'
+        : type === 'Sale Order'
+        ? 'SO'
+        : type === 'Credit Note'
+        ? 'CN'
+        : type === 'Purchase'
+        ? 'BILL'
+        : type === 'Purchase Order'
+        ? 'PO'
+        : 'DN';
+    const seqRes = await tx.query(
+      `UPDATE store_settings SET ${col} = ${col} + 1, updated_at = NOW() WHERE id = 1 RETURNING ${col}`
+    );
+    const usedNum = Math.max(1, Number(seqRes.rows[0]?.[col] || 2) - 1);
+    invoiceNo = `${prefix}-${String(usedNum).padStart(4, '0')}`;
+  }
+
+  const enrichedItems = items.map((it) => {
+    const prod = it.productId ? productMap.get(it.productId) : null;
+    const itemName = it.name || prod?.name || 'Item';
     const unitCost =
-      type === 'Sale' && product && Number(product.cost) > 0 ? round2(product.cost) : null;
+      type === 'Sale' && prod && Number(prod.cost) > 0 ? round2(prod.cost) : null;
+    return {
+      ...it,
+      name: itemName,
+      unitCost,
+    };
+  });
 
-    const entryRes = await tx.query(
+  const attachments = normalizeAttachments(input.attachments);
+  const firstItem = enrichedItems[0] || null;
+  const itemSummary = enrichedItems.map((it) => `${it.name} × ${it.qty}`).join(', ');
+  const note = [isTrade ? itemSummary : '', rawNote].filter(Boolean).join(' · ');
+  const paymentType =
+    paidAmt === 0
+      ? 'Credit'
+      : payments.length > 1
+      ? 'Multiple'
+      : balanceDue > 0
+      ? 'Partial'
+      : payments[0]?.method || channel;
+  const stateOfSupply = String(input.stateOfSupply ?? '').trim();
+  const terms = String(input.terms ?? '').trim();
+  const idempotencyKey = input.idempotencyKey ? String(input.idempotencyKey).trim() : null;
+
+  let entryRow;
+  if (targetId) {
+    const updRes = await tx.query(
+      `UPDATE entries SET
+        type = $2, date = $3, party_id = $4, product_id = $5, qty = $6, unit_rate = $7,
+        unit_cost = $8, amount = $9, note = $10, channel = $11, due = $12, cash = $13,
+        invoice_no = $14, payment_type = $15, received_amount = $16, balance_due = $17,
+        discount_total = $18, tax_total = $19, subtotal = $20, total_qty = $21,
+        state_of_supply = $22, terms = $23, payments_json = $24::jsonb,
+        items_json = $25::jsonb, attachments_json = $26::jsonb,
+        cash_delta = $27, bank_delta = $28
+       WHERE id = $1
+       RETURNING *`,
+      [
+        targetId,
+        type,
+        date,
+        partyId || null,
+        firstItem?.productId || null,
+        firstItem ? firstItem.qty : null,
+        firstItem ? firstItem.rate : null,
+        firstItem?.unitCost ?? null,
+        amount,
+        note,
+        channel,
+        due,
+        cash,
+        invoiceNo,
+        paymentType,
+        paidAmt,
+        balanceDue,
+        discountTotal,
+        taxTotal,
+        subtotal,
+        totalQty,
+        stateOfSupply,
+        terms,
+        JSON.stringify(payments),
+        JSON.stringify(enrichedItems),
+        JSON.stringify(attachments),
+        cashDelta,
+        bankDelta,
+      ]
+    );
+    entryRow = updRes.rows[0];
+  } else {
+    const entryId = crypto.randomUUID();
+    const insRes = await tx.query(
       `INSERT INTO entries
-       (id, type, date, party_id, product_id, qty, unit_rate, unit_cost, amount, note, channel, due, cash)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+       (id, type, date, party_id, product_id, qty, unit_rate, unit_cost, amount, note, channel, due, cash,
+        invoice_no, payment_type, received_amount, balance_due, discount_total, tax_total, subtotal, total_qty,
+        state_of_supply, terms, payments_json, items_json, attachments_json, cash_delta, bank_delta, idempotency_key)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,$25::jsonb,$26::jsonb,$27,$28,$29)
        RETURNING *`,
       [
         entryId,
         type,
         date,
         partyId || null,
-        product ? product.id : null,
-        qty,
-        rate !== null ? round2(rate) : null,
-        unitCost,
+        firstItem?.productId || null,
+        firstItem ? firstItem.qty : null,
+        firstItem ? firstItem.rate : null,
+        firstItem?.unitCost ?? null,
         amount,
         note,
         channel,
         due,
         cash,
+        invoiceNo,
+        paymentType,
+        paidAmt,
+        balanceDue,
+        discountTotal,
+        taxTotal,
+        subtotal,
+        totalQty,
+        stateOfSupply,
+        terms,
+        JSON.stringify(payments),
+        JSON.stringify(enrichedItems),
+        JSON.stringify(attachments),
+        cashDelta,
+        bankDelta,
+        idempotencyKey,
+      ]
+    );
+    entryRow = insRes.rows[0];
+  }
+
+  const logTimestamp = new Date(`${date}T12:00:00`).getTime();
+  for (const it of enrichedItems) {
+    await tx.query(
+      `INSERT INTO entry_items
+       (entry_id, product_id, item_name, qty, unit, rate, unit_cost, tax_mode, tax_rate, tax_amount,
+        discount_amount, total, description, serial_numbers, batch, mrp, quality, barcode)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18)`,
+      [
+        entryRow.id,
+        it.productId || null,
+        it.name,
+        it.qty,
+        it.unit,
+        it.rate,
+        it.unitCost,
+        it.taxMode,
+        it.taxRate,
+        it.taxAmount,
+        it.discount,
+        it.total,
+        it.description,
+        JSON.stringify(it.serialNumbers || []),
+        it.batch,
+        it.mrp,
+        it.quality,
+        it.barcode,
       ]
     );
 
-    if (trade) {
-      const logTimestamp = new Date(`${date}T12:00:00`).getTime();
+    if (stockDir !== 0 && it.productId) {
       await tx.query(
-        `INSERT INTO stock_logs (product_id, product_name, type, change, log_date, entry_id)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [product.id, product.name, type, stockChange, logTimestamp, entryId]
+        `INSERT INTO stock_logs (product_id, product_name, type, change, log_date, entry_id, unit_price, total_amount)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          it.productId,
+          it.name,
+          type,
+          stockDir * it.qty,
+          logTimestamp,
+          entryRow.id,
+          it.rate,
+          it.total,
+        ]
       );
     }
+  }
 
-    return mapEntry(entryRes.rows[0], true);
+  return mapEntry(entryRow, true);
+}
+
+export async function recordTransaction(db, input) {
+  return db.withTransaction(async (tx) => {
+    if (input.idempotencyKey) {
+      const existing = await tx.query('SELECT * FROM entries WHERE idempotency_key = $1', [
+        String(input.idempotencyKey).trim(),
+      ]);
+      if (existing.rows.length > 0) {
+        return mapEntry(existing.rows[0], true);
+      }
+    }
+    return applyTransactionInsideTx(tx, input, null, '');
+  });
+}
+
+export async function updateTransaction(db, entryId, input) {
+  return db.withTransaction(async (tx) => {
+    const oldRes = await tx.query('SELECT * FROM entries WHERE id = $1 FOR UPDATE', [entryId]);
+    if (!oldRes.rows.length) {
+      throw new HttpError(404, 'Transaction not found.');
+    }
+    const oldEntry = oldRes.rows[0];
+    await reverseEntryEffects(tx, oldEntry);
+    await tx.query('DELETE FROM entry_items WHERE entry_id = $1', [entryId]);
+    return applyTransactionInsideTx(tx, input, entryId, oldEntry.invoice_no || '');
+  });
+}
+
+export async function deleteTransaction(db, entryId) {
+  return db.withTransaction(async (tx) => {
+    const oldRes = await tx.query('SELECT * FROM entries WHERE id = $1 FOR UPDATE', [entryId]);
+    if (!oldRes.rows.length) {
+      throw new HttpError(404, 'Transaction not found.');
+    }
+    await reverseEntryEffects(tx, oldRes.rows[0]);
+    await tx.query('DELETE FROM entries WHERE id = $1', [entryId]);
+    return { ok: true, id: entryId };
   });
 }
 
@@ -577,7 +1194,6 @@ export function validateBackupPayload(d) {
         hasStrings(p, ['id', 'name', 'category', 'code', 'desc']) &&
         ID_PATTERN.test(p.id) &&
         hasNumbers(p, ['cost', 'qty', 'sale']) &&
-        p.qty >= 0 &&
         p.cost >= 0 &&
         p.sale >= 0 &&
         Number.isInteger(p.qty) &&
@@ -641,10 +1257,13 @@ export async function restoreBackup(db, payload) {
 
   await db.withTransaction(async (tx) => {
     await tx.query('DELETE FROM stock_logs');
+    await tx.query('DELETE FROM entry_items');
     await tx.query('DELETE FROM entries');
     await tx.query('DELETE FROM parties');
     await tx.query('DELETE FROM products');
-    await tx.query("UPDATE accounts SET balance = 0, updated_at = NOW() WHERE id IN ('Cash', 'Bank')");
+    await tx.query(
+      "UPDATE accounts SET balance = 0, updated_at = NOW() WHERE id IN ('Cash', 'Bank')"
+    );
 
     await tx.query(
       `INSERT INTO store_settings (id, shop_name, updated_at)
@@ -695,8 +1314,8 @@ export async function restoreBackup(db, payload) {
 
     for (const p of clean.parties) {
       await tx.query(
-        `INSERT INTO parties (id, name, phone, open_balance, balance, date)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
+        `INSERT INTO parties (id, name, phone, open_balance, balance, date, party_group)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
         [
           p.id,
           p.name.trim(),
@@ -704,6 +1323,7 @@ export async function restoreBackup(db, payload) {
           round2(p.open),
           partyBalances.get(p.id) ?? round2(p.open),
           String(p.date || todayIso()),
+          String(p.group || 'General'),
         ]
       );
     }
@@ -711,9 +1331,11 @@ export async function restoreBackup(db, payload) {
     const entryIds = new Set();
     for (const e of clean.entries) {
       entryIds.add(e.id);
+      const cDelta = e.channel === 'Cash' ? round2(e.cash) : 0;
+      const bDelta = e.channel === 'Bank' ? round2(e.cash) : 0;
       await tx.query(
-        `INSERT INTO entries (id, type, date, party_id, amount, note, channel, due, cash)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        `INSERT INTO entries (id, type, date, party_id, amount, note, channel, due, cash, cash_delta, bank_delta, received_amount, balance_due, subtotal)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
         [
           e.id,
           e.type,
@@ -724,6 +1346,11 @@ export async function restoreBackup(db, payload) {
           e.channel,
           round2(e.due),
           round2(e.cash),
+          cDelta,
+          bDelta,
+          e.channel === 'Credit' ? 0 : round2(e.amount),
+          e.channel === 'Credit' ? round2(e.amount) : 0,
+          round2(e.amount),
         ]
       );
     }

@@ -10,13 +10,14 @@ import {
   adjustProductStock,
   createOrUpdateParty,
   createOrUpdateProduct,
+  deleteTransaction,
   exportBackup,
   getStoreState,
   recordTransaction,
   restoreBackup,
   updateSettings,
+  updateTransaction,
 } from './store-service.js';
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
 
@@ -172,6 +173,26 @@ export function createApp({ db, config }) {
       const entry = await recordTransaction(db, req.body || {});
       const state = await getStoreState(db);
       res.status(201).json({ entry, state });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/transactions/:id', async (req, res, next) => {
+    try {
+      const entry = await updateTransaction(db, req.params.id, req.body || {});
+      const state = await getStoreState(db);
+      res.json({ entry, state });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/transactions/:id', async (req, res, next) => {
+    try {
+      const result = await deleteTransaction(db, req.params.id);
+      const state = await getStoreState(db);
+      res.json({ ...result, state });
     } catch (err) {
       next(err);
     }

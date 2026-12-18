@@ -78,6 +78,8 @@ function makeDomMock() {
     ['fields', makeEl('fields')],
     ['modalActions', makeEl('modalActions')],
     ['modalSave', makeEl('modalSave')],
+    ['sheetHost', makeEl('sheetHost')],
+    ['printArea', makeEl('printArea')],
   ]);
 
   const doc = {
@@ -94,8 +96,9 @@ function makeDomMock() {
 }
 
 async function createUiRuntime(cookie) {
-  const [appJs, reportsJs, shopJs] = await Promise.all([
+  const [appJs, billingJs, reportsJs, shopJs] = await Promise.all([
     fs.readFile(path.join(PUBLIC_DIR, 'app.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'billing.js'), 'utf8'),
     fs.readFile(path.join(PUBLIC_DIR, 'reports.js'), 'utf8'),
     fs.readFile(path.join(PUBLIC_DIR, 'shop.js'), 'utf8'),
   ]);
@@ -126,6 +129,7 @@ async function createUiRuntime(cookie) {
       throw new Error('Unexpected alert: ' + m);
     },
     confirm: () => true,
+    crypto,
     Number,
     String,
     Boolean,
@@ -145,6 +149,7 @@ async function createUiRuntime(cookie) {
 
   vm.createContext(context);
   vm.runInContext(appJs, context, { filename: 'public/app.js' });
+  vm.runInContext(billingJs, context, { filename: 'public/billing.js' });
   vm.runInContext(reportsJs, context, { filename: 'public/reports.js' });
   vm.runInContext(shopJs, context, { filename: 'public/shop.js' });
   await vm.runInContext('boot()', context);
@@ -340,7 +345,7 @@ test('drawer-to-ledger, description-only search, and sale+expense updating dashb
   assert.equal(vm.runInContext('screen', context), 'All Parties');
   assert.ok(byId.get('panel').innerHTML.includes('Karthik Mobiles'));
   assert.ok(byId.get('panel').innerHTML.includes('You’ll Get'));
-  assert.ok(byId.get('fabHost').innerHTML.includes('Add new party'));
+  assert.ok(byId.get('fabHost').innerHTML.includes('New Party'));
 
   // Open Karthik Mobiles ledger
   await vm.runInContext(`partyId = ${JSON.stringify(party.id)}; go('party')`, context);
@@ -354,8 +359,7 @@ test('drawer-to-ledger, description-only search, and sale+expense updating dashb
   assert.ok(byId.get('panel').innerHTML.includes('SERVICE'));
   assert.ok(byId.get('panel').innerHTML.includes('CATEGORIES'));
   assert.ok(byId.get('panel').innerHTML.includes('UNIT'));
-  assert.ok(byId.get('panel').innerHTML.includes('indiamart'));
-  assert.ok(byId.get('panel').innerHTML.includes('(3869...)'));
+  assert.ok(byId.get('panel').innerHTML.includes('38691234'));
 
   const androidHtml = vm.runInContext(`query = 'android'; rows()`, context);
   assert.equal((androidHtml.match(/data-id="/g) || []).length, 1);

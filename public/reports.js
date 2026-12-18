@@ -315,6 +315,17 @@ function openReportsTutorialModal() {
 }
 
 function saleEntryCostInfo(e) {
+  if (Array.isArray(e.items) && e.items.length > 0) {
+    let totalCost = 0;
+    for (const it of e.items) {
+      if (it.unitCost === null || it.unitCost === undefined || !Number.isFinite(Number(it.unitCost))) {
+        return { known: false, cost: null, profit: null };
+      }
+      totalCost += Number(it.unitCost) * Number(it.qty || 1);
+    }
+    totalCost = Math.round(totalCost * 100) / 100;
+    return { known: true, cost: totalCost, profit: Math.round((e.amount - totalCost) * 100) / 100 };
+  }
   if (e.unitCost !== null && e.unitCost !== undefined && Number.isFinite(Number(e.unitCost))) {
     const qty = Number(e.qty || 1);
     const totalCost = Math.round(Number(e.unitCost) * qty * 100) / 100;

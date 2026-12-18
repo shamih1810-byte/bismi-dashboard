@@ -4,7 +4,7 @@ const money = (n) =>
   '₹ ' + Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 const qtyFmt = (n) =>
-  Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 
 const esc = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) =>
@@ -15,7 +15,10 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 
 function shortDate(val) {
   if (!val) return '';
-  const d = typeof val === 'number' ? new Date(val) : new Date(String(val).length === 10 ? val + 'T12:00:00' : val);
+  const d =
+    typeof val === 'number'
+      ? new Date(val)
+      : new Date(String(val).length === 10 ? val + 'T12:00:00' : val);
   if (Number.isNaN(d.getTime())) return String(val);
   const day = String(d.getDate()).padStart(2, '0');
   const mon = MONTHS[d.getMonth()];
@@ -26,18 +29,29 @@ function shortDate(val) {
 function shortCode(code) {
   const s = String(code ?? '').trim();
   if (!s) return '';
-  return s.length > 6 ? s.slice(0, 4) + '...' : s;
+  return s.length > 8 ? s.slice(0, 6) + '...' : s;
+}
+
+function stockColorClass(qty) {
+  const n = Number(qty || 0);
+  if (n > 0) return 'stock-pos';
+  if (n < 0) return 'stock-neg';
+  return 'stock-zero';
 }
 
 const ICONS = {
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>',
   menu: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>',
   dots: '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>',
+  close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>',
   search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
   filter: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18l-7 8v5l-4 2v-7L3 5z"/></svg>',
   settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
   barcode: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7V5h2M20 7V5h-2M4 17v2h2M20 17v2h-2"/><path d="M7 8v8M10 8v8M12 8v8M15 8v8M17 8v8"/></svg>',
-  share: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M14 9V5l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11z"/></svg>',
+  share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/></svg>',
+  print: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>',
+  excel: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13l4 4M12 13l-4 4"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
   userPlus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M16 11h6"/></svg>',
   plusCircle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>',
   shop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l1.5-5h15L21 9"/><path d="M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0"/><path d="M5 12v8h14v-8"/><path d="M9 20v-5h6v5"/></svg>',
@@ -68,6 +82,10 @@ function emptyStoreState() {
     email: '',
     phone: '',
     reportsTutorialDismissed: false,
+    nextInvoiceSeq: 1,
+    nextBillSeq: 1,
+    defaultState: '',
+    itemFieldConfig: { batch: true, serial: true, mrp: true, quality: true },
     products: [],
     log: [],
     parties: [],
@@ -83,17 +101,24 @@ let screen = 'Parties';
 let backTarget = 'Parties';
 let selected = '';
 let query = '';
+let txQuery = '';
+let txFilterTypes = [];
 let itemTab = 'PRODUCT';
-let itemStockFilter = 'all'; // 'all' | 'in' | 'out'
+let itemStockFilter = 'all'; // 'all' | 'pos' | 'zero' | 'neg'
 let itemCategoryFilter = '';
-let partyFilter = 'all'; // 'all' | 'get' | 'give' | 'settled'
+let partyFilter = { receivable: false, payable: false, groups: [] };
 let partySort = 'recent'; // 'recent' | 'name' | 'balance'
-let partyFilterOpen = false;
 let reportKey = '';
 let reportSearch = '';
 let reportSearchOpen = false;
 let selectedReportParty = '';
-let drawerExpanded = { Parties: true, Sale: false, Purchase: false, 'Cash & Bank': false, 'Backup/Restore': false };
+let drawerExpanded = {
+  Parties: true,
+  Sale: false,
+  Purchase: false,
+  'Cash & Bank': false,
+  'Backup/Restore': false,
+};
 
 const product = () => state.products.find((p) => p.id === selected);
 const stat = (label, val) => '<div><small>' + label + '</small>' + val + '</div>';
@@ -109,15 +134,26 @@ function matchesItemQuery(p, rawQuery) {
 function matchesPartyQuery(p, rawQuery) {
   const q = String(rawQuery ?? '').trim().toLowerCase();
   if (!q) return true;
-  return [p.name, p.phone].some((v) => String(v ?? '').toLowerCase().includes(q));
+  return [p.name, p.phone, p.group].some((v) => String(v ?? '').toLowerCase().includes(q));
+}
+
+function matchesTxQuery(e, rawQuery) {
+  const q = String(rawQuery ?? '').trim().toLowerCase();
+  if (!q) return true;
+  const partyName = state.parties.find((p) => p.id === e.party)?.name || 'Walk-in Cash';
+  return [partyName, e.invoiceNo, e.type, e.note, e.date, e.channel, e.paymentType].some((v) =>
+    String(v ?? '').toLowerCase().includes(q)
+  );
 }
 
 function itemMatchesFilters(p) {
   const kind = p.kind === 'Service' ? 'Service' : 'Product';
   if (itemTab === 'PRODUCT' && kind !== 'Product') return false;
   if (itemTab === 'SERVICE' && kind !== 'Service') return false;
-  if (itemStockFilter === 'in' && !(Number(p.qty) > 0)) return false;
-  if (itemStockFilter === 'out' && Number(p.qty) > 0) return false;
+  const qNum = Number(p.qty || 0);
+  if (itemStockFilter === 'pos' && !(qNum > 0)) return false;
+  if (itemStockFilter === 'zero' && qNum !== 0) return false;
+  if (itemStockFilter === 'neg' && !(qNum < 0)) return false;
   if (itemCategoryFilter && String(p.category || '').trim() !== itemCategoryFilter) return false;
   return matchesItemQuery(p, query);
 }
@@ -139,28 +175,31 @@ function rows() {
     }
     return '<div class="empty">No matching items.</div>';
   }
+
   return found
     .map((p) => {
       const sc = shortCode(p.code);
-      const stockClass = Number(p.qty) > 0 ? 'green' : 'pink';
+      const cls = stockColorClass(p.qty);
       const cat = String(p.category || '').trim();
       return (
-        '<div class="list-row" data-id="' +
+        '<div class="item-compact" data-id="' +
         esc(p.id) +
         '" role="button" tabindex="0">' +
-        '<div class="item-row-top"><div>' +
+        '<div class="item-compact-top">' +
+        '<div style="min-width:0">' +
         '<span class="item-title">' +
         esc(p.name) +
-        (sc ? '<span class="item-code">(' + esc(sc) + ')</span>' : '') +
         '</span>' +
-        (cat ? '<div><span class="item-cat">' + esc(cat.toUpperCase()) + '</span></div>' : '') +
+        (sc ? '<span class="item-code">(' + esc(sc) + ')</span>' : '') +
+        (cat ? '<span class="item-cat">' + esc(cat) + '</span>' : '') +
         '</div>' +
-        '<button type="button" class="share-ico" data-share-item="' +
+        '<button type="button" class="mini-ico" data-share-item="' +
         esc(p.id) +
         '" aria-label="Share item">' +
         ICONS.share +
-        '</button></div>' +
-        '<div class="item-stats">' +
+        '</button>' +
+        '</div>' +
+        '<div class="item-stats-compact">' +
         '<div><small>Sale Price</small><span>' +
         money(p.sale) +
         '</span></div>' +
@@ -168,7 +207,7 @@ function rows() {
         money(p.cost) +
         '</span></div>' +
         '<div><small>In Stock</small><span class="' +
-        stockClass +
+        cls +
         '">' +
         qtyFmt(p.qty) +
         '</span></div>' +
@@ -184,19 +223,28 @@ function ledger(id) {
       .filter((t) => !id || t.id === id)
       .slice()
       .reverse()
-      .map(
-        (t) =>
+      .map((t) => {
+        const p = state.products.find((x) => x.id === t.id);
+        const totalAmt =
+          t.totalAmount !== undefined && t.totalAmount !== null
+            ? Number(t.totalAmount)
+            : Math.abs(Number(t.change || 0)) * Number(p?.cost || 0);
+        return (
           '<div class="list-row"><div class="line"><strong>' +
           esc(t.type) +
           '</strong><b>' +
           (t.change > 0 ? '+' : '') +
-          t.change +
-          '</b></div><div class="party-date">' +
-          esc(t.name) +
+          qtyFmt(t.change) +
+          '</b></div><div class="line" style="margin-top:3px"><small class="muted">' +
+          esc(shortDate(t.date)) +
           ' · ' +
-          new Date(t.date).toLocaleString('en-IN') +
-          '</div></div>'
-      )
+          new Date(t.date).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) +
+          (t.reason ? ' · ' + esc(t.reason) : '') +
+          '</small><small class="muted">Total: ' +
+          money(totalAmt) +
+          '</small></div></div>'
+        );
+      })
       .join('') || '<div class="empty">No stock transactions yet.</div>'
   );
 }
@@ -218,13 +266,15 @@ function input(label, fieldKey, value = '', attrs = '') {
 function openForm(titleText, html, save, opts = {}) {
   fields.innerHTML = '<h2>' + titleText + '</h2>' + html;
   const actionsEl = document.getElementById('modalActions');
-  const saveBtn = document.getElementById('modalSave');
   if (opts.infoOnly) {
-    actionsEl.innerHTML = '<button type="button" class="primary" onclick="modal.close()">Close</button>';
+    actionsEl.innerHTML =
+      '<button type="button" class="primary" onclick="modal.close()">Close</button>';
   } else {
     actionsEl.innerHTML =
       '<button type="button" onclick="modal.close()">Cancel</button>' +
-      '<button class="red" id="modalSave">' +
+      '<button class="' +
+      (opts.btnClass || 'red') +
+      '" id="modalSave">' +
       esc(opts.saveLabel || 'Save') +
       '</button>';
   }
@@ -248,6 +298,38 @@ function openForm(titleText, html, save, opts = {}) {
     }
   };
   modal.showModal();
+}
+
+function closeSheet() {
+  const host = document.getElementById('sheetHost');
+  if (host) host.innerHTML = '';
+}
+
+function openSheet(titleText, bodyHtml, onMount) {
+  const host = document.getElementById('sheetHost');
+  if (!host) return;
+  host.innerHTML =
+    '<div class="sheet-backdrop" id="sheetBackdrop">' +
+    '<div class="sheet-panel" role="dialog" aria-modal="true" aria-label="' +
+    esc(titleText) +
+    '">' +
+    '<div class="sheet-head"><h3>' +
+    esc(titleText) +
+    '</h3><button type="button" class="icon-btn" id="sheetCloseBtn" aria-label="Close">' +
+    ICONS.close +
+    '</button></div>' +
+    bodyHtml +
+    '</div></div>';
+
+  const backdrop = document.getElementById('sheetBackdrop');
+  const closeBtn = document.getElementById('sheetCloseBtn');
+  if (closeBtn) closeBtn.onclick = closeSheet;
+  if (backdrop) {
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) closeSheet();
+    };
+  }
+  if (typeof onMount === 'function') onMount(host);
 }
 
 async function api(url, options = {}) {
@@ -284,16 +366,32 @@ function go(s) {
 }
 
 function adjustStock() {
+  const p = product();
+  if (!p) return;
+  const todayStr = new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 10);
   openForm(
-    'Adjust stock',
-    '<label>Transaction<select name="type"><option>Purchase</option><option>Sale</option></select></label>' +
-      input('Quantity', 'qty', 1, 'type="number" min="1" step="1" required'),
+    'Adjust Stock · ' + esc(p.name),
+    '<div class="muted" style="margin-bottom:8px">Current stock: <b>' +
+      qtyFmt(p.qty) +
+      '</b></div>' +
+      '<label>Adjustment type<select name="type"><option value="Increase">Add / Increase stock</option><option value="Decrease">Reduce / Decrease stock</option></select></label>' +
+      input('Quantity', 'qty', 1, 'type="number" min="1" step="1" required') +
+      input('Adjustment date', 'date', todayStr, 'type="date" required') +
+      input('Adjustment reason', 'reason', '', 'maxlength="160" required'),
     async (d) => {
       const res = await api('/api/products/' + encodeURIComponent(selected) + '/adjust', {
         method: 'POST',
-        body: JSON.stringify({ type: d.type, qty: Number(d.qty) }),
+        body: JSON.stringify({
+          type: d.type,
+          qty: Number(d.qty),
+          date: d.date,
+          reason: d.reason,
+        }),
       });
       if (res && res.state) state = res.state;
-    }
+    },
+    { btnClass: 'primary', saveLabel: 'Save Adjustment' }
   );
 }

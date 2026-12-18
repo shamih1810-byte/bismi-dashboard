@@ -270,7 +270,24 @@
     .report-table th{color:var(--muted);font-weight:600;font-size:12px;background:#f8fafd}
     .report-table td.num,.report-table th.num{text-align:right;white-space:nowrap}
     footer{text-align:center;color:var(--muted);font-size:12.5px;padding:16px}
-    video.cam-preview{width:100%;max-height:220px;border-radius:10px;background:#111;margin:8px 0}
+    video.cam-preview{width:100%;max-height:240px;border-radius:10px;background:#111;margin:8px 0;object-fit:cover}
+    .scan-box{position:relative;border-radius:12px;overflow:hidden;background:#0f172a;margin:8px 0}
+    .scan-reticle{position:absolute;inset:14% 12%;border:2px solid rgba(56,189,248,.9);border-radius:10px;box-shadow:0 0 0 999px rgba(0,0,0,.35);pointer-events:none}
+    .scan-laser{position:absolute;left:14%;right:14%;height:2px;background:#ef4444;box-shadow:0 0 8px #ef4444;top:50%;animation:scanPulse 1.6s ease-in-out infinite;pointer-events:none}
+    @keyframes scanPulse{0%,100%{transform:translateY(-28px)}50%{transform:translateY(28px)}}
+    .status-pill{display:inline-block;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:700}
+    .st-active,.st-repaired,.st-completed{background:#e2f6ef;color:#087a59}
+    .st-soon,.st-pending,.st-inspection{background:#fff4e5;color:#9a5b00}
+    .st-expired,.st-rejected,.st-voided{background:#fde8ec;color:#b51638}
+    .st-sent,.st-replaced,.st-available{background:#e8f3ff;color:#0b66b8}
+    .rep-tabs{display:flex;gap:6px;overflow-x:auto;padding:8px 12px;background:#fff;border-bottom:1px solid var(--line);scrollbar-width:none}
+    .rep-tabs button{padding:7px 12px;font-size:12.5px;border-radius:18px;white-space:nowrap;background:#f4f7fb;border:1px solid #d8e2ee;color:var(--ink)}
+    .rep-tabs button.active{background:var(--blue);color:#fff;border-color:var(--blue)}
+    .kpi-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+    @media(min-width:640px){.kpi-grid{grid-template-columns:repeat(4,1fr)}}
+    .kpi-box{background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px 12px;box-shadow:var(--card-shadow)}
+    .kpi-box small{display:block;font-size:11.5px;color:var(--muted)}
+    .kpi-box b{display:block;font-size:15px;margin-top:3px}
 
     /* Printable Invoice View */
     #printArea{display:none}
@@ -311,7 +328,12 @@
       </div>
     </form>
   </dialog>
+  <script src="/vendor/zxing.min.js"></script>
+  <script src="/vendor/jsbarcode.min.js"></script>
+  <script src="/vendor/write-excel-file.min.js"></script>
   <script src="app.js"></script>
+  <script src="scanner.js"></script>
+  <script src="warranty.js"></script>
   <script src="billing.js"></script>
   <script src="reports.js"></script>
   <script src="shop.js"></script>

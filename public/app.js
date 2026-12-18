@@ -74,22 +74,36 @@ const ICONS = {
   chevRight: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg>',
   crown: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 18h18v2H3v-2zm0-2L5 7l5 4 2-6 2 6 5-4 2 9H3z"/></svg>',
   play: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>',
 };
 
 function emptyStoreState() {
   return {
-    shop: 'Bismillah Mobiles',
+    shop: 'BISMILLAH MOBILES',
     email: '',
-    phone: '',
+    phone: '+91 9486475357',
+    websiteUrl: 'https://bismillahmobiles.in/',
     reportsTutorialDismissed: false,
     nextInvoiceSeq: 1,
     nextBillSeq: 1,
     defaultState: '',
+    expenseCategories: [
+      'Rent',
+      'Electricity',
+      'Salary',
+      'Transport',
+      'Internet',
+      'Maintenance',
+      'Miscellaneous',
+    ],
     itemFieldConfig: { batch: true, serial: true, mrp: true, quality: true },
     products: [],
     log: [],
     parties: [],
     entries: [],
+    serializedUnits: [],
+    warranties: [],
+    openClaimsCount: 0,
     accounts: { Cash: 0, Bank: 0 },
   };
 }
@@ -126,7 +140,8 @@ const stat = (label, val) => '<div><small>' + label + '</small>' + val + '</div>
 function matchesItemQuery(p, rawQuery) {
   const q = String(rawQuery ?? '').trim().toLowerCase();
   if (!q) return true;
-  return [p.name, p.desc, p.description, p.category, p.code].some((v) =>
+  const extras = Array.isArray(p.extraBarcodes) ? p.extraBarcodes.join(' ') : '';
+  return [p.name, p.desc, p.description, p.category, p.code, p.brand, p.model, extras].some((v) =>
     String(v ?? '').toLowerCase().includes(q)
   );
 }
@@ -373,9 +388,10 @@ function adjustStock() {
     .slice(0, 10);
   openForm(
     'Adjust Stock · ' + esc(p.name),
-    '<div class="muted" style="margin-bottom:8px">Current stock: <b>' +
+    '<div class="line" style="margin-bottom:8px"><span class="muted">Current stock: <b>' +
       qtyFmt(p.qty) +
-      '</b></div>' +
+      '</b></span>' +
+      '<button type="button" id="adjScanProdBtn" style="padding:5px 10px;font-size:12px">Scan Item</button></div>' +
       '<label>Adjustment type<select name="type"><option value="Increase">Add / Increase stock</option><option value="Decrease">Reduce / Decrease stock</option></select></label>' +
       input('Quantity', 'qty', 1, 'type="number" min="1" step="1" required') +
       input('Adjustment date', 'date', todayStr, 'type="date" required') +
@@ -394,4 +410,21 @@ function adjustStock() {
     },
     { btnClass: 'primary', saveLabel: 'Save Adjustment' }
   );
+  const scanBtn = document.getElementById('adjScanProdBtn');
+  if (scanBtn && typeof openScannerModal === 'function') {
+    scanBtn.onclick = () => {
+      modal.close();
+      openScannerModal({
+        mode: 'lookup',
+        onResult: (_c, lookup) => {
+          if (lookup?.product) {
+            selected = lookup.product.id;
+            adjustStock();
+          } else {
+            throw new Error('No product matched that barcode.');
+          }
+        },
+      });
+    };
+  }
 }

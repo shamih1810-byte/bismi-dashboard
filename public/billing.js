@@ -682,9 +682,26 @@ function bindSalePurchaseEvents(isPurchase) {
   };
   document.getElementById('billAddItemsBtn').onclick = () => startAddLineItem(-1);
   document.getElementById('billBarcodeBtn').onclick = () => {
-    openBarcodeModal((matchedProduct) => {
-      if (matchedProduct) startAddLineItem(-1, matchedProduct);
-    });
+    if (typeof openScannerModal === 'function') {
+      openScannerModal({
+        mode: isPurchase ? 'purchase' : 'sale',
+        onResult: (code, lookup) => {
+          if (!lookup?.found) {
+            throw new Error('No product matched "' + code + '".');
+          }
+          addScannedItemToDraftBill(bill, lookup, code, {
+            isPurchase,
+            allowRepeatIncrement: true,
+          });
+          rerender();
+        },
+        onCreateProduct: (code) => edit({ code }),
+      });
+    } else {
+      openBarcodeModal((matchedProduct) => {
+        if (matchedProduct) startAddLineItem(-1, matchedProduct);
+      });
+    }
   };
 
   document.querySelectorAll('[data-edit-line]').forEach((btnEl) => {
@@ -1045,7 +1062,9 @@ function renderAddLineItemPage() {
         '<h3>Mobile / Product Details</h3>' +
         (cfg.serial !== false
           ? '<div><label>Add Serial / IMEI Number</label>' +
-            '<div style="display:flex;gap:8px"><input id="liSerialInput" style="flex:1"><button type="button" id="liAddSerialBtn" class="primary">Add</button></div>' +
+            '<div style="display:flex;gap:8px"><input id="liSerialInput" style="flex:1"><button type="button" class="square-btn" id="liScanSerialBtn" aria-label="Scan IMEI or serial">' +
+            ICONS.barcode +
+            '</button><button type="button" id="liAddSerialBtn" class="primary">Add</button></div>' +
             '<div class="serial-chips" id="liSerialChips">' +
             (line.serialNumbers || [])
               .map(
@@ -1208,17 +1227,40 @@ function bindAddLineEvents(isPurchase) {
   if (hsnInp) hsnInp.oninput = (e) => (line.hsn = e.target.value);
   document.getElementById('liDesc').oninput = (e) => (line.description = e.target.value);
 
+  const addSerialVal = (raw) => {
+    const val = String(raw || '').trim();
+    if (!val) return;
+    line.serialNumbers = line.serialNumbers || [];
+    if (line.serialNumbers.some((s) => s.toLowerCase() === val.toLowerCase())) {
+      alert('Duplicate IMEI / Serial number already added.');
+      return;
+    }
+    line.serialNumbers.push(val);
+    render();
+  };
+  const serInp = document.getElementById('liSerialInput');
+  if (serInp) {
+    serInp.onkeydown = (e) => {
+      if (e.key === 'Enter' && serInp.value.trim()) {
+        e.preventDefault();
+        addSerialVal(serInp.value);
+      }
+    };
+  }
   const addSerBtn = document.getElementById('liAddSerialBtn');
   if (addSerBtn) {
     addSerBtn.onclick = () => {
       const inp = document.getElementById('liSerialInput');
-      const val = inp.value.trim();
-      if (!val) return;
-      line.serialNumbers = line.serialNumbers || [];
-      if (!line.serialNumbers.includes(val)) line.serialNumbers.push(val);
-      inp.value = '';
-      render();
+      addSerialVal(inp?.value);
     };
+  }
+  const scanSerBtn = document.getElementById('liScanSerialBtn');
+  if (scanSerBtn && typeof openScannerModal === 'function') {
+    scanSerBtn.onclick = () =>
+      openScannerModal({
+        mode: 'imei',
+        onCode: (codeStr) => addSerialVal(codeStr),
+      });
   }
   document.querySelectorAll('[data-del-serial]').forEach((b) => {
     b.onclick = () => {

@@ -732,7 +732,11 @@ test('migrations 004 & 005 preserve legacy records and historical non-GST invoic
   );
 
   const applied = await runMigrations(migDb);
-  assert.deepEqual(applied, ['004_invoice_settings.sql', '005_gst_invoice_upgrade.sql']);
+  assert.deepEqual(applied, [
+    '004_invoice_settings.sql',
+    '005_gst_invoice_upgrade.sql',
+    '006_barcode_warranty_reports.sql',
+  ]);
 
   // Enable GST later in settings — historical non-GST sale must remain non-GST (RETAIL INVOICE)
   await migDb.query(

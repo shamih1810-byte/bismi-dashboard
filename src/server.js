@@ -12,16 +12,36 @@ import {
   createOrUpdateProduct,
   deleteTransaction,
   exportBackup,
+  generateUniqueBarcode,
   getInvoiceData,
   getStoreState,
+  lookupBarcode,
   recordTransaction,
   restoreBackup,
   updateSettings,
   updateTransaction,
 } from './store-service.js';
+import {
+  createOrUpdateSerializedUnit,
+  createWarrantyClaim,
+  getClaimReceiptData,
+  getWarrantyCertificateData,
+  getWarrantyDashboardData,
+  listSerializedUnits,
+  updateWarrantyClaim,
+  updateWarrantyRecord,
+} from './warranty-service.js';
+import { generateAdvancedReports } from './reports-service.js';
 import { generateInvoicePdfBuffer, sanitizeInvoiceFilename } from './pdf-invoice.js';
+import {
+  generateBusinessReportPdfBuffer,
+  generateClaimReceiptPdfBuffer,
+  generateWarrantyCertificatePdfBuffer,
+  sanitizeSlugFilename,
+} from './pdf-documents.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
+const NODE_MODULES_DIR = path.resolve(__dirname, '..', 'node_modules');
 
 export function createApp({ db, config }) {
   const app = express();
@@ -224,6 +244,189 @@ export function createApp({ db, config }) {
     }
   });
 
+  app.get('/api/barcode/lookup', async (req, res, next) => {
+    try {
+      const result = await lookupBarcode(db, req.query.code || '');
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/barcode/generate', async (_req, res, next) => {
+    try {
+      const barcode = await generateUniqueBarcode(db);
+      res.json({ barcode });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/serialized', async (req, res, next) => {
+    try {
+      const units = await listSerializedUnits(db, {
+        productId: req.query.productId || '',
+        status: req.query.status || '',
+        search: req.query.search || '',
+      });
+      res.json({ units });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/serialized', async (req, res, next) => {
+    try {
+      const unit = await createOrUpdateSerializedUnit(db, req.body || {}, null, HttpError);
+      const state = await getStoreState(db);
+      res.status(201).json({ unit, state });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/serialized/:id', async (req, res, next) => {
+    try {
+      const unit = await createOrUpdateSerializedUnit(db, req.body || {}, req.params.id, HttpError);
+      const state = await getStoreState(db);
+      res.json({ unit, state });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/warranties', async (req, res, next) => {
+    try {
+      const data = await getWarrantyDashboardData(db, {
+        search: req.query.search || '',
+        status: req.query.status || 'all',
+      });
+      res.json(data);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/warranties/:id', async (req, res, next) => {
+    try {
+      const warranty = await updateWarrantyRecord(db, req.params.id, req.body || {}, HttpError);
+      const state = await getStoreState(db);
+      res.json({ warranty, state });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/warranties/:id/pdf', async (req, res, next) => {
+    try {
+      const st = await getStoreState(db);
+      const data = await getWarrantyCertificateData(db, req.params.id, st, HttpError);
+      const pdfBuffer = await generateWarrantyCertificatePdfBuffer(data);
+      const filename = sanitizeSlugFilename(
+        'Warranty',
+        data.warranty.certificateNo || data.warranty.id.slice(0, 8)
+      );
+      const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `${disposition}; filename="${filename}"`);
+      res.setHeader('Content-Length', String(pdfBuffer.length));
+      res.send(pdfBuffer);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/warranty-claims', async (req, res, next) => {
+    try {
+      const claim = await createWarrantyClaim(db, req.body || {}, HttpError);
+      const dashboard = await getWarrantyDashboardData(db);
+      const state = await getStoreState(db);
+      res.status(201).json({ claim, dashboard, state });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/warranty-claims/:id', async (req, res, next) => {
+    try {
+      const claim = await updateWarrantyClaim(db, req.params.id, req.body || {}, HttpError);
+      const dashboard = await getWarrantyDashboardData(db);
+      const state = await getStoreState(db);
+      res.json({ claim, dashboard, state });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/warranty-claims/:id/pdf', async (req, res, next) => {
+    try {
+      const st = await getStoreState(db);
+      const data = await getClaimReceiptData(db, req.params.id, st, HttpError);
+      const pdfBuffer = await generateClaimReceiptPdfBuffer(data);
+      const filename = sanitizeSlugFilename(
+        'Claim',
+        data.claim.claimNo || data.claim.id.slice(0, 8)
+      );
+      const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `${disposition}; filename="${filename}"`);
+      res.setHeader('Content-Length', String(pdfBuffer.length));
+      res.send(pdfBuffer);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/reports/advanced', async (req, res, next) => {
+    try {
+      const st = await getStoreState(db);
+      const report = await generateAdvancedReports(db, st, {
+        preset: req.query.preset || 'this_month',
+        from: req.query.from || '',
+        to: req.query.to || '',
+      });
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/reports/pdf', async (req, res, next) => {
+    try {
+      const st = await getStoreState(db);
+      const body = req.body || {};
+      const pdfBuffer = await generateBusinessReportPdfBuffer({
+        reportName: String(body.reportName || 'Business Report'),
+        rangeLabel: String(body.rangeLabel || 'Selected Period'),
+        generatedAtIst:
+          String(body.generatedAtIst || '') ||
+          new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+        summaryRows: Array.isArray(body.summaryRows) ? body.summaryRows : [],
+        columns: Array.isArray(body.columns) ? body.columns : [],
+        rows: Array.isArray(body.rows) ? body.rows : [],
+        shopSettings: st,
+      });
+      const filename = sanitizeSlugFilename('Report', body.slug || body.reportName || 'summary');
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Length', String(pdfBuffer.length));
+      res.send(pdfBuffer);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/audit-logs', async (_req, res, next) => {
+    try {
+      const r = await db.query(
+        'SELECT id, entity_type, entity_id, action, actor, details_json, created_at FROM audit_logs ORDER BY id DESC LIMIT 100'
+      );
+      res.json({ logs: r.rows });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get('/api/backup', async (_req, res, next) => {
     try {
       const backup = await exportBackup(db);
@@ -242,6 +445,16 @@ export function createApp({ db, config }) {
     } catch (err) {
       next(err);
     }
+  });
+
+  app.get('/vendor/zxing.min.js', (_req, res) => {
+    res.sendFile(path.join(NODE_MODULES_DIR, '@zxing', 'library', 'umd', 'index.min.js'));
+  });
+  app.get('/vendor/jsbarcode.min.js', (_req, res) => {
+    res.sendFile(path.join(NODE_MODULES_DIR, 'jsbarcode', 'dist', 'JsBarcode.all.min.js'));
+  });
+  app.get('/vendor/write-excel-file.min.js', (_req, res) => {
+    res.sendFile(path.join(NODE_MODULES_DIR, 'write-excel-file', 'bundle', 'write-excel-file.min.js'));
   });
 
   app.use(

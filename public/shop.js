@@ -530,6 +530,10 @@ function renderDrawerContent() {
         '</div>'
       : '') +
     dRow(ICONS.items, 'Items', 'Items') +
+    dRow(ICONS.barcode, 'Barcode Scanner', 'barcodeScan') +
+    dRow(ICONS.shield, 'Warranty Management', 'Warranties', {
+      sub: state.openClaimsCount ? state.openClaimsCount + ' open claim(s)' : 'IMEI & Claims',
+    }) +
     dRow(ICONS.dashboard, 'Business Dashboard', 'Business Dashboard') +
     dRow(ICONS.reports, 'Reports', 'Reports') +
     dRow(ICONS.sale, 'Sale', 'toggleDrawer:Sale', { chev: chev('Sale') }) +
@@ -768,6 +772,7 @@ function render() {
     'Business Dashboard',
     'Reports',
     'reportDetail',
+    'Warranties',
     'Cash & Bank',
     'Sale',
     'Purchase',
@@ -1124,6 +1129,7 @@ function render() {
         '</button>'
     );
     panel.innerHTML = renderReportsView();
+    if (typeof bindReportsViewEvents === 'function') bindReportsViewEvents();
     const rs = document.getElementById('repSearchInput');
     if (rs) {
       rs.focus();
@@ -1132,6 +1138,24 @@ function render() {
         render();
       };
     }
+    return;
+  }
+
+  if (screen === 'Warranties') {
+    setHeader(
+      'back',
+      'Warranty Management',
+      '<button type="button" class="icon-btn" id="refreshWarrantyHdrBtn" aria-label="Refresh">' +
+        ICONS.sync +
+        '</button>'
+    );
+    panel.innerHTML =
+      typeof renderWarrantyManagementView === 'function'
+        ? renderWarrantyManagementView()
+        : '<div class="empty">Loading warranty module…</div>';
+    if (typeof bindWarrantyDashboardEvents === 'function') bindWarrantyDashboardEvents();
+    const rf = document.getElementById('refreshWarrantyHdrBtn');
+    if (rf && typeof fetchWarrantyDashboard === 'function') rf.onclick = () => fetchWarrantyDashboard(true);
     return;
   }
 
@@ -1173,15 +1197,24 @@ function render() {
     const metaText = [
       p.kind,
       p.unit,
+      p.brand && 'Brand ' + p.brand,
+      p.model && 'Model ' + p.model,
+      p.variant && p.variant,
       p.hsn && 'HSN/SAC ' + p.hsn,
       p.batch && 'Batch ' + p.batch,
       p.serial && 'Serial ' + p.serial,
       p.mrp && 'MRP ' + money(p.mrp),
       p.quality && 'Quality ' + p.quality,
       p.basis,
+      p.taxRate ? 'GST ' + p.taxRate + '%' : '',
+      p.warrantyApplicable && p.warrantyDuration
+        ? 'Warranty: ' + p.warrantyDuration + ' ' + (p.warrantyUnit || 'Months') + ' (' + (p.warrantyType || 'Manufacturer') + ')'
+        : '',
     ]
       .filter(Boolean)
       .join(' · ');
+
+    const prodUnits = (state.serializedUnits || []).filter((u) => u.productId === p.id);
 
     panel.innerHTML =
       '<div class="card" style="margin:12px">' +
@@ -1198,8 +1231,37 @@ function render() {
       stat('Category', esc(p.category || '—')) +
       '</div>' +
       photoHtml +
+      (Array.isArray(p.extraBarcodes) && p.extraBarcodes.length
+        ? '<p class="muted" style="font-size:12px;margin-top:8px">Additional Barcodes: ' +
+          esc(p.extraBarcodes.join(', ')) +
+          '</p>'
+        : '') +
       (metaText ? '<p class="muted" style="margin-top:10px">' + esc(metaText) + '</p>' : '') +
+      '<div class="btn-row" style="margin-bottom:0">' +
+      (p.code ? btn('Print Barcode Label', 'printBarcodeLabel', 'primary') : '') +
+      btn('Edit / Warranty / Barcode', 'Edit item') +
       '</div>' +
+      '</div>' +
+      (prodUnits.length
+        ? '<div class="pad" style="padding-bottom:6px;font-weight:700">Tracked IMEI / Serial Units (' +
+          prodUnits.length +
+          ')</div><div class="surface">' +
+          prodUnits
+            .map(
+              (u) =>
+                '<div class="list-row line"><span><b>' +
+                esc(u.imei1 || u.serialNumber) +
+                '</b>' +
+                (u.customerName ? '<br><small class="muted">Sold to ' + esc(u.customerName) + '</small>' : '') +
+                '</span><span class="status-pill ' +
+                (u.status === 'Available' ? 'st-available' : 'st-expired') +
+                '">' +
+                esc(u.status) +
+                '</span></div>'
+            )
+            .join('') +
+          '</div>'
+        : '') +
       '<div class="pad" style="padding-bottom:6px;font-weight:700">Stock Transactions</div>' +
       '<div class="surface">' +
       ledger(p.id) +
@@ -1248,7 +1310,40 @@ function render() {
     return;
   }
 
-  if (['Sale', 'Purchase', 'Expense'].includes(screen)) {
+  if (screen === 'Expense') {
+    setHeader('back', 'Expenses', btn('＋ Add', 'Add Expense', 'plain'));
+    const expList = state.entries.filter((e) => e.type === 'Expense');
+    const totalExp = sum(expList, (e) => e.amount);
+    const catTotals = new Map();
+    for (const ex of expList) {
+      const cat = ex.expenseCategory || ex.note || 'Miscellaneous';
+      catTotals.set(cat, (catTotals.get(cat) || 0) + Number(ex.amount || 0));
+    }
+    panel.innerHTML =
+      '<div class="card" style="margin:12px">' +
+      '<div class="line"><span>Total Expenses (' +
+      expList.length +
+      ')</span><b class="danger">' +
+      money(totalExp) +
+      '</b></div>' +
+      (catTotals.size
+        ? '<div class="party-sub" style="margin-top:8px">' +
+          [...catTotals.entries()]
+            .map(([c, amt]) => '<span class="group-pill">' + esc(c) + ': ' + money(amt) + '</span>')
+            .join('') +
+          '</div>'
+        : '') +
+      '<div class="btn-row" style="margin-bottom:0">' +
+      btn('＋ Add Expense', 'Add Expense', 'primary') +
+      btn('Manage Categories', 'manageExpenseCats') +
+      '</div></div>' +
+      '<div class="surface">' +
+      entries(expList, 'No expense records yet.', 'Add Expense', 'Add Expense') +
+      '</div>';
+    return;
+  }
+
+  if (['Sale', 'Purchase'].includes(screen)) {
     setHeader('back', screen, btn('＋ Add', 'Add ' + screen, 'plain'));
     panel.innerHTML =
       '<div class="surface">' +
@@ -1435,34 +1530,87 @@ function editSimpleTransaction(existing) {
   const type = existing.type;
   const expense = type === 'Expense';
   const partyOptions = state.parties.map((p) => [p.id, p.name]);
+  const expCats = (state.expenseCategories || [
+    'Rent',
+    'Electricity',
+    'Salary',
+    'Transport',
+    'Internet',
+    'Maintenance',
+    'Miscellaneous',
+  ]).map((c) => [c, c]);
+  let attachments = Array.isArray(existing.attachments) ? [...existing.attachments] : [];
+
   openForm(
     'Edit ' + type,
-    (expense ? '' : opt('Party', 'party', partyOptions)) +
+    (expense
+      ? opt('Expense category', 'expenseCategory', expCats)
+      : opt('Party', 'party', partyOptions)) +
       input('Amount (₹)', 'amount', existing.amount, nums) +
-      opt('Account', 'channel', [
-        ['Cash', 'Cash'],
-        ['Bank', 'Bank'],
-      ]) +
+      opt(
+        'Payment method',
+        'paymentMethod',
+        ['Cash', 'Bank', 'UPI', 'Card', 'Cheque'].map((m) => [m, m])
+      ) +
       input(expense ? 'Expense category or description' : 'Note', 'note', existing.note, expense ? 'required' : '') +
-      input('Date', 'date', existing.date, 'type="date" required'),
+      input('Date', 'date', existing.date, 'type="date" required') +
+      (expense
+        ? '<label>Receipt attachment (optional)<input type="file" name="expReceipt" accept="image/*,.pdf"></label>' +
+          (attachments.length
+            ? '<div class="muted" style="font-size:12px">Attached: ' +
+              esc(attachments.map((a) => a.name).join(', ')) +
+              '</div>'
+            : '')
+        : ''),
     async (d) => {
+      const pm = d.paymentMethod || 'Cash';
+      const channel = pm === 'Cash' ? 'Cash' : 'Bank';
       const res = await api('/api/transactions/' + encodeURIComponent(existing.id), {
         method: 'PUT',
         body: JSON.stringify({
           type,
           party: d.party || '',
           amount: Number(d.amount),
-          channel: d.channel,
+          channel,
+          paymentMethod: pm,
+          payments: [{ method: pm, account: channel, amount: Number(d.amount), reference: '' }],
+          expenseCategory: expense ? d.expenseCategory || '' : undefined,
           note: d.note || '',
           date: d.date,
+          attachments,
         }),
       });
       if (res && res.state) state = res.state;
     }
   );
   if (!expense && form.elements.party) form.elements.party.value = existing.party;
-  if (form.elements.channel) {
-    form.elements.channel.value = existing.channel === 'Bank' ? 'Bank' : 'Cash';
+  if (expense && form.elements.expenseCategory) {
+    form.elements.expenseCategory.value = existing.expenseCategory || expCats[0][0];
+  }
+  if (form.elements.paymentMethod) {
+    form.elements.paymentMethod.value =
+      existing.paymentType && ['Cash', 'Bank', 'UPI', 'Card', 'Cheque'].includes(existing.paymentType)
+        ? existing.paymentType
+        : existing.channel === 'Bank'
+        ? 'Bank'
+        : 'Cash';
+  }
+  const recEl = form.elements?.expReceipt;
+  if (recEl) {
+    recEl.onchange = () => {
+      const f = recEl.files[0];
+      if (!f) return;
+      if (f.size > 900000) {
+        alert('Choose a receipt under 900 KB.');
+        recEl.value = '';
+        return;
+      }
+      const r = new FileReader();
+      r.onload = () => {
+        attachments = [{ name: f.name, type: f.type, size: f.size, data: r.result }];
+      };
+      r.readAsDataURL(f);
+    };
   }
 }
 
@@ -1481,27 +1629,50 @@ function transaction(type) {
   }
 
   const partyOptions = state.parties.map((p) => [p.id, p.name]);
+  const expCats = (state.expenseCategories || [
+    'Rent',
+    'Electricity',
+    'Salary',
+    'Transport',
+    'Internet',
+    'Maintenance',
+    'Miscellaneous',
+  ]).map((c) => [c, c]);
   const idemKey = crypto.randomUUID();
+  let attachments = [];
+
   openForm(
     type,
-    (expense ? '' : opt('Party', 'party', partyOptions)) +
+    (expense
+      ? opt('Expense category', 'expenseCategory', expCats)
+      : opt('Party', 'party', partyOptions)) +
       input('Amount (₹)', 'amount', '', nums) +
-      opt('Account', 'channel', [
-        ['Cash', 'Cash'],
-        ['Bank', 'Bank'],
-      ]) +
+      opt(
+        'Payment method',
+        'paymentMethod',
+        ['Cash', 'Bank', 'UPI', 'Card', 'Cheque'].map((m) => [m, m])
+      ) +
       input(expense ? 'Expense category or description' : 'Note', 'note', '', expense ? 'required' : '') +
-      input('Date', 'date', today(), 'type="date" required'),
+      input('Date', 'date', today(), 'type="date" required') +
+      (expense
+        ? '<label>Receipt attachment (optional)<input type="file" name="expReceipt" accept="image/*,.pdf"></label>'
+        : ''),
     async (d) => {
+      const pm = d.paymentMethod || 'Cash';
+      const channel = pm === 'Cash' ? 'Cash' : 'Bank';
       const res = await api('/api/transactions', {
         method: 'POST',
         body: JSON.stringify({
           type,
           party: d.party || '',
           amount: Number(d.amount),
-          channel: d.channel,
+          channel,
+          paymentMethod: pm,
+          payments: [{ method: pm, account: channel, amount: Number(d.amount), reference: '' }],
+          expenseCategory: expense ? d.expenseCategory || '' : undefined,
           note: d.note || '',
           date: d.date,
+          attachments,
           idempotencyKey: idemKey,
         }),
       });
@@ -1511,9 +1682,40 @@ function transaction(type) {
   if (screen === 'party' && form.elements.party) {
     form.elements.party.value = partyId;
   }
+  const recEl = form.elements?.expReceipt;
+  if (recEl) {
+    recEl.onchange = () => {
+      const f = recEl.files[0];
+      if (!f) return;
+      if (f.size > 900000) {
+        alert('Choose a receipt under 900 KB.');
+        recEl.value = '';
+        return;
+      }
+      const r = new FileReader();
+      r.onload = () => {
+        attachments = [{ name: f.name, type: f.type, size: f.size, data: r.result }];
+      };
+      r.readAsDataURL(f);
+    };
+  }
 }
 
 function openBarcodeModal(onPickProduct = null) {
+  if (typeof openScannerModal === 'function') {
+    return openScannerModal({
+      mode: onPickProduct ? 'sale' : 'lookup',
+      onResult: (_code, lookup) => {
+        if (onPickProduct && lookup?.product) {
+          onPickProduct(lookup.product);
+        } else if (lookup?.product) {
+          selected = lookup.product.id;
+          go('detail');
+        }
+      },
+      onCreateProduct: (code) => edit({ code }),
+    });
+  }
   const canScan =
     typeof window !== 'undefined' &&
     'BarcodeDetector' in window &&
@@ -1804,6 +2006,30 @@ async function act(a) {
   }
   if (a === 'billingSettings') return openFieldConfigModal();
   if (a === 'barcodeScan') return openBarcodeModal();
+  if (a === 'printBarcodeLabel') {
+    const p = product();
+    if (p && typeof openPrintBarcodeLabelModal === 'function') return openPrintBarcodeLabelModal(p);
+    return;
+  }
+  if (a === 'manageExpenseCats') {
+    const curCats = (state.expenseCategories || []).join('\n');
+    return openForm(
+      'Expense Categories',
+      '<label>One category per line<textarea name="cats" rows="7">' + esc(curCats) + '</textarea></label>',
+      async (d) => {
+        const list = String(d.cats || '')
+          .split(/[\n,]+/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const res = await api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ expenseCategories: list }),
+        });
+        if (res) state = res;
+      },
+      { btnClass: 'primary', saveLabel: 'Save Categories' }
+    );
+  }
   if (a === 'toggleReportSearch') {
     reportSearchOpen = !reportSearchOpen;
     if (!reportSearchOpen) reportSearch = '';
@@ -2090,15 +2316,57 @@ function edit(old, defaultKind = 'Product') {
     ) +
       input('Item name', 'name', p.name, 'required maxlength="150"') +
       input('Unit', 'unit', p.unit || 'Piece') +
-      input('Item code / Barcode', 'code', p.code) +
-      input('Item category', 'category', p.category) +
-      input('Description', 'desc', p.desc) +
-      input('HSN/SAC code', 'hsn', p.hsn) +
-      input('Batch number', 'batch', p.batch) +
-      input('Serial / IMEI number', 'serial', p.serial) +
+      '<div style="display:flex;gap:6px;align-items:end">' +
+      '<div style="flex:1">' +
+      input('Item code / Barcode', 'code', p.code || '', 'id="editProdCodeInp"') +
+      '</div>' +
+      '<button type="button" class="square-btn" id="editScanCodeBtn" aria-label="Scan barcode">' +
+      ICONS.barcode +
+      '</button>' +
+      '<button type="button" id="editGenCodeBtn" style="padding:10px 12px;font-size:12px">Generate</button>' +
+      '</div>' +
+      input(
+        'Additional barcodes (comma-separated, optional)',
+        'extraBarcodes',
+        Array.isArray(p.extraBarcodes) ? p.extraBarcodes.join(', ') : ''
+      ) +
+      '<div class="grid-2">' +
+      input('Item category', 'category', p.category || '') +
+      input('Brand', 'brand', p.brand || '') +
+      '</div>' +
+      '<div class="grid-2">' +
+      input('Model', 'model', p.model || '') +
+      input('Variant / Specs', 'variant', p.variant || '') +
+      '</div>' +
+      input('Description', 'desc', p.desc || '') +
+      '<div class="grid-2">' +
+      input('HSN/SAC code', 'hsn', p.hsn || '') +
+      input('Low stock alert qty', 'lowStockThreshold', p.lowStockThreshold ?? 3, 'type="number" min="0" step="1"') +
+      '</div>' +
+      input('Batch number', 'batch', p.batch || '') +
+      input('Serial / IMEI number', 'serial', p.serial || '') +
       '<div class="grid-2">' +
       input('MRP (₹)', 'mrp', p.mrp ?? 0, 'type="number" min="0" step="0.01"') +
       input('Quality type', 'quality', p.quality || '') +
+      '</div>' +
+      '<label class="sheet-opt" style="padding:6px 0"><span>Warranty Applicable</span><input type="checkbox" name="warrantyApplicable" id="prodWarChk"' +
+      (p.warrantyApplicable ? ' checked' : '') +
+      '></label>' +
+      '<div id="prodWarBox"' +
+      (p.warrantyApplicable ? '' : ' hidden') +
+      ' style="border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:8px;background:#fafcff">' +
+      opt(
+        'Warranty Type',
+        'warrantyType',
+        ['Manufacturer', 'Shop', 'Extended Warranty'].map((t) => [t, t])
+      ) +
+      '<div class="grid-2">' +
+      input('Duration', 'warrantyDuration', p.warrantyDuration ?? 12, 'type="number" min="0" step="1"') +
+      opt('Duration Unit', 'warrantyUnit', ['Months', 'Days', 'Years'].map((u) => [u, u])) +
+      '</div>' +
+      input('Warranty Provider', 'warrantyProvider', p.warrantyProvider || '') +
+      input('Warranty Terms', 'warrantyTerms', p.warrantyTerms || '') +
+      input('Warranty Exclusions', 'warrantyExclusions', p.warrantyExclusions || '') +
       '</div>' +
       '<label>Item photo<input type="file" name="picture" accept="image/*"></label>' +
       '<div class="line"><button type="button" id="priceTab">Pricing</button><button type="button" id="stockTab">Stock</button></div>' +
@@ -2128,7 +2396,14 @@ function edit(old, defaultKind = 'Product') {
       const payload = {
         name,
         code,
+        extraBarcodes: String(d.extraBarcodes || '')
+          .split(/[\n,]+/)
+          .map((x) => x.trim())
+          .filter(Boolean),
         category: d.category.trim(),
+        brand: (d.brand || '').trim(),
+        model: (d.model || '').trim(),
+        variant: (d.variant || '').trim(),
         desc: d.desc.trim(),
         kind: d.kind,
         unit: d.unit,
@@ -2137,6 +2412,14 @@ function edit(old, defaultKind = 'Product') {
         serial: d.serial,
         mrp: Number(d.mrp || 0),
         quality: d.quality || '',
+        lowStockThreshold: Number(d.lowStockThreshold || 3),
+        warrantyApplicable: Boolean(d.warrantyApplicable),
+        warrantyType: d.warrantyType || 'Manufacturer',
+        warrantyDuration: Number(d.warrantyDuration || 0),
+        warrantyUnit: d.warrantyUnit || 'Months',
+        warrantyProvider: (d.warrantyProvider || '').trim(),
+        warrantyTerms: (d.warrantyTerms || '').trim(),
+        warrantyExclusions: (d.warrantyExclusions || '').trim(),
         basis: d.basis,
         taxRate: Number(d.taxRate || 0),
         photo,
@@ -2155,6 +2438,44 @@ function edit(old, defaultKind = 'Product') {
       }
     }
   );
+
+  if (form.elements.warrantyType) form.elements.warrantyType.value = p.warrantyType || 'Manufacturer';
+  if (form.elements.warrantyUnit) form.elements.warrantyUnit.value = p.warrantyUnit || 'Months';
+  const warChk = document.getElementById('prodWarChk');
+  const warBox = document.getElementById('prodWarBox');
+  if (warChk && warBox) {
+    warChk.onchange = () => {
+      warBox.hidden = !warChk.checked;
+    };
+  }
+  const genBtn = document.getElementById('editGenCodeBtn');
+  if (genBtn) {
+    genBtn.onclick = async () => {
+      genBtn.disabled = true;
+      try {
+        const res = await api('/api/barcode/generate', { method: 'POST' });
+        const inp = document.getElementById('editProdCodeInp');
+        if (inp && res?.barcode) inp.value = res.barcode;
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        genBtn.disabled = false;
+      }
+    };
+  }
+  const scBtn = document.getElementById('editScanCodeBtn');
+  if (scBtn && typeof openScannerModal === 'function') {
+    scBtn.onclick = () => {
+      const inp = document.getElementById('editProdCodeInp');
+      openScannerModal({
+        mode: 'fill',
+        initialValue: inp?.value || '',
+        onCode: (codeStr) => {
+          edit({ ...p, code: codeStr }, kindVal);
+        },
+      });
+    };
+  }
 
   const pick = form.elements.picture;
   const saveBtn = document.getElementById('modalSave');

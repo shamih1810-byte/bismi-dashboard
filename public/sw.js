@@ -1,10 +1,15 @@
-const STATIC_CACHE = 'bm-static-v3';
+const STATIC_CACHE = 'bm-static-v4';
 const PUBLIC_ASSETS = [
   '/manifest.webmanifest',
   '/assets/bismillah-logo.jpg',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
+  '/vendor/zxing.min.js',
+  '/vendor/jsbarcode.min.js',
+  '/vendor/write-excel-file.min.js',
   '/app.js',
+  '/scanner.js',
+  '/warranty.js',
   '/billing.js',
   '/reports.js',
   '/shop.js',

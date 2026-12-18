@@ -1,4 +1,15 @@
 import crypto from 'node:crypto';
+import {
+  WARRANTY_TYPES,
+  WARRANTY_UNITS,
+  applySerializedAndWarrantiesOnTx,
+  reverseSerializedAndWarrantiesOnTx,
+  logAudit,
+  mapWarranty,
+  mapSerializedUnit,
+  findSerializedUnitByCode,
+  todayIstIso,
+} from './warranty-service.js';
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -41,6 +52,24 @@ const DEFAULT_SHOP_NAME = 'BISMILLAH MOBILES';
 const DEFAULT_SHOP_PHONE = '+91 9486475357';
 const DEFAULT_WEBSITE_URL = 'https://bismillahmobiles.in/';
 const DEFAULT_THANK_YOU = 'Thank you for shopping with Bismillah Mobiles!';
+const DEFAULT_EXPENSE_CATEGORIES = [
+  'Rent',
+  'Electricity',
+  'Salary',
+  'Transport',
+  'Internet',
+  'Maintenance',
+  'Miscellaneous',
+];
+
+function ean13CheckDigit(digits12) {
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    const d = Number(digits12[i]);
+    sum += i % 2 === 0 ? d : d * 3;
+  }
+  return String((10 - (sum % 10)) % 10);
+}
 
 function round2(n) {
   return Math.round(Number(n) * 100) / 100;
@@ -154,11 +183,16 @@ function mapProduct(row) {
     id: row.id,
     name: row.name,
     code: row.code,
+    extraBarcodes: parseJsonField(row.extra_barcodes, []),
     category: row.category,
+    brand: row.brand || '',
+    model: row.model || '',
+    variant: row.variant || '',
     desc: row.description,
     sale: Number(row.sale),
     cost: Number(row.cost),
     qty: Number(row.qty),
+    lowStockThreshold: Number(row.low_stock_threshold ?? 3),
     kind: row.kind,
     unit: row.unit,
     hsn: row.hsn,
@@ -169,6 +203,13 @@ function mapProduct(row) {
     taxRate: Number(row.tax_rate ?? 0),
     mrp: Number(row.mrp ?? 0),
     quality: row.quality || '',
+    warrantyApplicable: Boolean(row.warranty_applicable),
+    warrantyType: row.warranty_type || 'Manufacturer',
+    warrantyDuration: Number(row.warranty_duration ?? 0),
+    warrantyUnit: row.warranty_unit || 'Months',
+    warrantyProvider: row.warranty_provider || '',
+    warrantyTerms: row.warranty_terms || '',
+    warrantyExclusions: row.warranty_exclusions || '',
     customFields: parseJsonField(row.custom_fields, {}),
   };
 }
@@ -240,6 +281,7 @@ function mapEntry(row, includeDetails = false) {
     entry.igstTotal = Number(row.igst_total ?? 0);
     entry.roundOff = Number(row.round_off ?? 0);
     entry.gstSummary = parseJsonField(row.gst_summary_json, []);
+    entry.expenseCategory = row.expense_category || '';
   }
   return entry;
 }
@@ -296,12 +338,13 @@ function computeReports({ products, parties, entries, accounts }) {
 }
 
 export async function getStoreState(db) {
-  const [settingsRes, accountsRes, productsRes, partiesRes, entriesRes, logsRes] =
+  const [settingsRes, accountsRes, productsRes, partiesRes, entriesRes, logsRes, serRes, warRes, claimRes] =
     await Promise.all([
       db.query(
         `SELECT shop_name, shop_logo, email, phone, reports_tutorial_dismissed, next_invoice_seq, next_bill_seq,
                 default_state, item_field_config, shop_address, website_url, gst_registered, gstin,
-                invoice_prefix, invoice_terms, warranty_info, signature_text, invoice_thank_you
+                invoice_prefix, invoice_terms, warranty_info, signature_text, invoice_thank_you,
+                expense_categories
          FROM store_settings WHERE id = 1`
       ),
       db.query('SELECT id, balance FROM accounts'),
@@ -309,6 +352,9 @@ export async function getStoreState(db) {
       db.query('SELECT * FROM parties ORDER BY sort_order ASC, created_at ASC'),
       db.query('SELECT * FROM entries ORDER BY seq ASC'),
       db.query('SELECT * FROM stock_logs ORDER BY seq ASC'),
+      db.query('SELECT * FROM serialized_units ORDER BY created_at DESC'),
+      db.query('SELECT * FROM warranties ORDER BY created_at DESC'),
+      db.query('SELECT status FROM warranty_claims'),
     ]);
 
   const settings = settingsRes.rows[0] || {};
@@ -329,6 +375,7 @@ export async function getStoreState(db) {
   const warrantyInfo = settings.warranty_info || '';
   const signatureText = settings.signature_text || 'Authorised Signatory';
   const invoiceThankYou = settings.invoice_thank_you || DEFAULT_THANK_YOU;
+  const expenseCategories = parseJsonField(settings.expense_categories, DEFAULT_EXPENSE_CATEGORIES);
   const itemFieldConfig = parseJsonField(settings.item_field_config, {
     batch: true,
     serial: true,
@@ -344,6 +391,12 @@ export async function getStoreState(db) {
   const parties = partiesRes.rows.map((r) => mapParty(r, true));
   const entries = entriesRes.rows.map((r) => mapEntry(r, true));
   const log = logsRes.rows.map(mapLog);
+  const serializedUnits = serRes.rows.map(mapSerializedUnit);
+  const todayIsoVal = todayIstIso();
+  const warranties = warRes.rows.map((r) => mapWarranty(r, todayIsoVal));
+  const openClaimsCount = claimRes.rows.filter(
+    (c) => !['Completed', 'Rejected'].includes(c.status)
+  ).length;
 
   return {
     shop,
@@ -363,12 +416,16 @@ export async function getStoreState(db) {
     warrantyInfo,
     signatureText,
     invoiceThankYou,
+    expenseCategories,
     itemFieldConfig,
     products,
     log,
     parties,
     entries,
     accounts,
+    serializedUnits,
+    warranties,
+    openClaimsCount,
     reports: computeReports({ products, parties, entries, accounts }),
   };
 }
@@ -387,6 +444,18 @@ export async function exportBackup(db) {
     products: productsRes.rows.map((r) => {
       const p = mapProduct(r);
       delete p.taxRate;
+      delete p.extraBarcodes;
+      delete p.brand;
+      delete p.model;
+      delete p.variant;
+      delete p.lowStockThreshold;
+      delete p.warrantyApplicable;
+      delete p.warrantyType;
+      delete p.warrantyDuration;
+      delete p.warrantyUnit;
+      delete p.warrantyProvider;
+      delete p.warrantyTerms;
+      delete p.warrantyExclusions;
       delete p.mrp;
       delete p.quality;
       delete p.customFields;
@@ -402,7 +471,7 @@ export async function updateSettings(db, input = {}) {
   const curRes = await db.query(
     `SELECT shop_name, shop_logo, email, phone, reports_tutorial_dismissed, default_state, item_field_config,
             shop_address, website_url, gst_registered, gstin, invoice_prefix, invoice_terms,
-            warranty_info, signature_text, invoice_thank_you
+            warranty_info, signature_text, invoice_thank_you, expense_categories
      FROM store_settings WHERE id = 1`
   );
   const cur = curRes.rows[0] || {
@@ -421,6 +490,7 @@ export async function updateSettings(db, input = {}) {
     warranty_info: '',
     signature_text: 'Authorised Signatory',
     invoice_thank_you: DEFAULT_THANK_YOU,
+    expense_categories: DEFAULT_EXPENSE_CATEGORIES,
     item_field_config: { batch: true, serial: true, mrp: true, quality: true },
   };
 
@@ -509,12 +579,16 @@ export async function updateSettings(db, input = {}) {
           quality: true,
         });
 
+  const expenseCategories = Array.isArray(input.expenseCategories)
+    ? [...new Set(input.expenseCategories.map((c) => String(c || '').trim()).filter(Boolean))].slice(0, 30)
+    : parseJsonField(cur.expense_categories, DEFAULT_EXPENSE_CATEGORIES);
+
   await db.query(
     `INSERT INTO store_settings
        (id, shop_name, shop_logo, email, phone, reports_tutorial_dismissed, default_state, item_field_config,
         shop_address, website_url, gst_registered, gstin, invoice_prefix, invoice_terms,
-        warranty_info, signature_text, invoice_thank_you, updated_at)
-     VALUES (1, $1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW())
+        warranty_info, signature_text, invoice_thank_you, expense_categories, updated_at)
+     VALUES (1, $1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb, NOW())
      ON CONFLICT (id) DO UPDATE SET
        shop_name = EXCLUDED.shop_name,
        shop_logo = EXCLUDED.shop_logo,
@@ -532,6 +606,7 @@ export async function updateSettings(db, input = {}) {
        warranty_info = EXCLUDED.warranty_info,
        signature_text = EXCLUDED.signature_text,
        invoice_thank_you = EXCLUDED.invoice_thank_you,
+       expense_categories = EXCLUDED.expense_categories,
        updated_at = NOW()`,
     [
       shop,
@@ -550,6 +625,7 @@ export async function updateSettings(db, input = {}) {
       warrantyInfo,
       signatureText,
       invoiceThankYou,
+      JSON.stringify(expenseCategories.length ? expenseCategories : DEFAULT_EXPENSE_CATEGORIES),
     ]
   );
   return getStoreState(db);
@@ -559,10 +635,78 @@ export async function updateShopName(db, shopName) {
   return updateSettings(db, { shop: shopName });
 }
 
+export async function generateUniqueBarcode(db) {
+  const existing = await db.query('SELECT code, extra_barcodes FROM products');
+  const used = new Set();
+  for (const r of existing.rows) {
+    if (r.code) used.add(String(r.code).trim().toLowerCase());
+    for (const eb of parseJsonField(r.extra_barcodes, [])) {
+      used.add(String(eb).trim().toLowerCase());
+    }
+  }
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const rand9 = String(Math.floor(100000000 + Math.random() * 900000000));
+    const base12 = `200${rand9}`;
+    const candidate = `${base12}${ean13CheckDigit(base12)}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  const fallback12 = `200${String(Date.now()).slice(-9)}`;
+  return `${fallback12}${ean13CheckDigit(fallback12)}`;
+}
+
+export async function lookupBarcode(db, rawCode) {
+  const code = String(rawCode || '').trim();
+  if (!code) throw new HttpError(400, 'Enter a barcode or IMEI/serial code.');
+  const lower = code.toLowerCase();
+
+  // 1. Check serialized_units (IMEI 1, IMEI 2, Serial Number)
+  const serRow = await findSerializedUnitByCode(db, code);
+  if (serRow) {
+    const prodRes = serRow.product_id
+      ? await db.query('SELECT * FROM products WHERE id = $1', [serRow.product_id])
+      : { rows: [] };
+    return {
+      found: true,
+      matchedBy: 'serialized',
+      serializedUnit: mapSerializedUnit(serRow),
+      product: prodRes.rows[0] ? mapProduct(prodRes.rows[0]) : null,
+    };
+  }
+
+  // 2. Check product primary code and extra_barcodes
+  const prodRes = await db.query('SELECT * FROM products');
+  for (const row of prodRes.rows) {
+    if (String(row.code || '').trim().toLowerCase() === lower) {
+      return { found: true, matchedBy: 'code', product: mapProduct(row), serializedUnit: null };
+    }
+    const extras = parseJsonField(row.extra_barcodes, []);
+    if (extras.some((b) => String(b || '').trim().toLowerCase() === lower)) {
+      return { found: true, matchedBy: 'extra_barcode', product: mapProduct(row), serializedUnit: null };
+    }
+  }
+
+  return { found: false, matchedBy: null, product: null, serializedUnit: null };
+}
+
 export async function createOrUpdateProduct(db, input, existingId = null) {
   const name = String(input.name ?? '').trim();
   const code = String(input.code ?? '').trim();
+  const extraBarcodesRaw = Array.isArray(input.extraBarcodes)
+    ? input.extraBarcodes
+    : typeof input.extraBarcodes === 'string'
+    ? input.extraBarcodes.split(/[\n,]+/)
+    : [];
+  const extraBarcodes = [
+    ...new Set(
+      extraBarcodesRaw
+        .map((b) => String(b || '').trim())
+        .filter((b) => b && b.toLowerCase() !== code.toLowerCase())
+    ),
+  ].slice(0, 20);
   const category = String(input.category ?? '').trim();
+  const brand = String(input.brand ?? '').trim();
+  const model = String(input.model ?? '').trim();
+  const variant = String(input.variant ?? '').trim();
   const desc = String(input.desc ?? '').trim();
   const kind = input.kind === 'Service' ? 'Service' : 'Product';
   const unit = String(input.unit ?? 'Piece').trim() || 'Piece';
@@ -574,6 +718,16 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
   const photo = String(input.photo ?? '');
   const mrp = Number(input.mrp ?? 0);
   const quality = String(input.quality ?? '').trim();
+  const lowStockThreshold = Math.max(0, Math.trunc(Number(input.lowStockThreshold ?? 3)));
+  const warrantyApplicable = Boolean(input.warrantyApplicable);
+  const warrantyType = WARRANTY_TYPES.includes(input.warrantyType)
+    ? input.warrantyType
+    : 'Manufacturer';
+  const warrantyDuration = Math.max(0, Math.trunc(Number(input.warrantyDuration ?? 0)));
+  const warrantyUnit = WARRANTY_UNITS.includes(input.warrantyUnit) ? input.warrantyUnit : 'Months';
+  const warrantyProvider = String(input.warrantyProvider ?? '').trim();
+  const warrantyTerms = String(input.warrantyTerms ?? '').trim();
+  const warrantyExclusions = String(input.warrantyExclusions ?? '').trim();
   const customFields =
     input.customFields && typeof input.customFields === 'object' ? input.customFields : {};
 
@@ -593,13 +747,20 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
   }
 
   return db.withTransaction(async (tx) => {
-    if (code) {
-      const dup = await tx.query(
-        'SELECT id FROM products WHERE code = $1 AND ($2::text IS NULL OR id <> $2)',
-        [code, existingId]
+    const allCodesToCheck = [code, ...extraBarcodes].filter(Boolean).map((c) => c.toLowerCase());
+    if (allCodesToCheck.length > 0) {
+      const otherProds = await tx.query(
+        'SELECT id, name, code, extra_barcodes FROM products WHERE ($1::text IS NULL OR id <> $1)',
+        [existingId]
       );
-      if (dup.rows.length > 0) {
-        throw new HttpError(409, 'This barcode is already in use.');
+      for (const op of otherProds.rows) {
+        const opCodes = [op.code, ...parseJsonField(op.extra_barcodes, [])]
+          .filter(Boolean)
+          .map((c) => String(c).trim().toLowerCase());
+        const hit = allCodesToCheck.find((c) => opCodes.includes(c));
+        if (hit) {
+          throw new HttpError(409, `This barcode is already in use by ${op.name}.`);
+        }
       }
     }
 
@@ -609,17 +770,25 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
 
       const res = await tx.query(
         `UPDATE products
-         SET name = $2, code = $3, category = $4, description = $5,
-             sale = $6, cost = $7, kind = $8, unit = $9, hsn = $10,
-             batch = $11, serial = $12, basis = $13, photo = $14,
-             mrp = $15, quality = $16, custom_fields = $17::jsonb, tax_rate = $18, updated_at = NOW()
+         SET name = $2, code = $3, extra_barcodes = $4::jsonb, category = $5,
+             brand = $6, model = $7, variant = $8, description = $9,
+             sale = $10, cost = $11, kind = $12, unit = $13, hsn = $14,
+             batch = $15, serial = $16, basis = $17, photo = $18,
+             mrp = $19, quality = $20, custom_fields = $21::jsonb, tax_rate = $22,
+             low_stock_threshold = $23, warranty_applicable = $24, warranty_type = $25,
+             warranty_duration = $26, warranty_unit = $27, warranty_provider = $28,
+             warranty_terms = $29, warranty_exclusions = $30, updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
         [
           existingId,
           name,
           code,
+          JSON.stringify(extraBarcodes),
           category,
+          brand,
+          model,
+          variant,
           desc,
           round2(sale),
           round2(cost),
@@ -634,6 +803,14 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
           quality,
           JSON.stringify(customFields),
           round2(taxRate),
+          lowStockThreshold,
+          warrantyApplicable,
+          warrantyType,
+          warrantyDuration,
+          warrantyUnit,
+          warrantyProvider,
+          warrantyTerms,
+          warrantyExclusions,
         ]
       );
       return mapProduct(res.rows[0]);
@@ -647,14 +824,21 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
     const id = input.id && ID_PATTERN.test(input.id) ? input.id : crypto.randomUUID();
     const res = await tx.query(
       `INSERT INTO products
-       (id, name, code, category, description, sale, cost, qty, kind, unit, hsn, batch, serial, basis, photo, mrp, quality, custom_fields, tax_rate)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19)
+       (id, name, code, extra_barcodes, category, brand, model, variant, description, sale, cost, qty,
+        kind, unit, hsn, batch, serial, basis, photo, mrp, quality, custom_fields, tax_rate,
+        low_stock_threshold, warranty_applicable, warranty_type, warranty_duration, warranty_unit,
+        warranty_provider, warranty_terms, warranty_exclusions)
+       VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22::jsonb,$23,$24,$25,$26,$27,$28,$29,$30,$31)
        RETURNING *`,
       [
         id,
         name,
         code,
+        JSON.stringify(extraBarcodes),
         category,
+        brand,
+        model,
+        variant,
         desc,
         round2(sale),
         round2(cost),
@@ -670,6 +854,14 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
         quality,
         JSON.stringify(customFields),
         round2(taxRate),
+        lowStockThreshold,
+        warrantyApplicable,
+        warrantyType,
+        warrantyDuration,
+        warrantyUnit,
+        warrantyProvider,
+        warrantyTerms,
+        warrantyExclusions,
       ]
     );
 
@@ -834,6 +1026,7 @@ function normalizeLineItems(input, isTrade) {
         discount: round2(discount),
         description: String(raw.description || '').trim(),
         serialNumbers,
+        serializedUnits: Array.isArray(raw.serializedUnits) ? raw.serializedUnits : undefined,
         batch: String(raw.batch || '').trim(),
         mrp: round2(Number(raw.mrp || 0)),
         quality: String(raw.quality || '').trim(),
@@ -933,6 +1126,7 @@ function normalizePayments(input, amount, isTrade) {
 }
 
 async function reverseEntryEffects(tx, oldEntry) {
+  await reverseSerializedAndWarrantiesOnTx(tx, oldEntry, HttpError);
   const oldItemsRes = await tx.query('SELECT * FROM entry_items WHERE entry_id = $1', [oldEntry.id]);
   const oldItems = oldItemsRes.rows;
   const oldStockDir = getStockDirection(oldEntry.type);
@@ -1171,6 +1365,7 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
         total: lineTotal,
         description: it.description,
         serialNumbers: it.serialNumbers,
+        serializedUnits: it.serializedUnits,
         batch: it.batch,
         mrp: it.mrp,
         quality: it.quality,
@@ -1300,11 +1495,16 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
 
   const entryTime = String(input.entryTime || '').trim().slice(0, 20) || nowTimeIndia();
   const gstRegisteredSnapshot = isSaleFamily ? isSellerGstRegistered : taxTotal > 0;
+  const expenseCategory = expense
+    ? String(input.expenseCategory || '').trim() || rawNote || 'Miscellaneous'
+    : '';
 
   const attachments = normalizeAttachments(input.attachments);
   const firstItem = enrichedItems[0] || null;
   const itemSummary = enrichedItems.map((it) => `${it.name} × ${it.qty}`).join(', ');
-  const note = [isTrade ? itemSummary : '', rawNote].filter(Boolean).join(' · ');
+  const note = expense
+    ? rawNote || expenseCategory
+    : [isTrade ? itemSummary : '', rawNote].filter(Boolean).join(' · ');
   const paymentType =
     paidAmt === 0
       ? 'Credit'
@@ -1329,7 +1529,8 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
         cash_delta = $27, bank_delta = $28, customer_phone = $29,
         entry_time = $30, customer_address = $31, customer_gstin = $32,
         gst_registered_snapshot = $33, taxable_total = $34, cgst_total = $35,
-        sgst_total = $36, igst_total = $37, round_off = $38, gst_summary_json = $39::jsonb
+        sgst_total = $36, igst_total = $37, round_off = $38, gst_summary_json = $39::jsonb,
+        expense_category = $40
        WHERE id = $1
        RETURNING *`,
       [
@@ -1372,6 +1573,7 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
         igstTotal,
         roundOff,
         JSON.stringify(gstSummary),
+        expenseCategory,
       ]
     );
     entryRow = updRes.rows[0];
@@ -1382,9 +1584,9 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
        (id, type, date, party_id, product_id, qty, unit_rate, unit_cost, amount, note, channel, due, cash,
         invoice_no, payment_type, received_amount, balance_due, discount_total, tax_total, subtotal, total_qty,
         state_of_supply, terms, payments_json, items_json, attachments_json, cash_delta, bank_delta, idempotency_key, customer_phone,
-        entry_time, customer_address, customer_gstin, gst_registered_snapshot, taxable_total, cgst_total, sgst_total, igst_total, round_off, gst_summary_json)
+        entry_time, customer_address, customer_gstin, gst_registered_snapshot, taxable_total, cgst_total, sgst_total, igst_total, round_off, gst_summary_json, expense_category)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,$25::jsonb,$26::jsonb,$27,$28,$29,$30,
-               $31,$32,$33,$34,$35,$36,$37,$38,$39,$40::jsonb)
+               $31,$32,$33,$34,$35,$36,$37,$38,$39,$40::jsonb,$41)
        RETURNING *`,
       [
         entryId,
@@ -1427,6 +1629,7 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
         igstTotal,
         roundOff,
         JSON.stringify(gstSummary),
+        expenseCategory,
       ]
     );
     entryRow = insRes.rows[0];
@@ -1488,6 +1691,29 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
     }
   }
 
+  if (isTrade) {
+    await applySerializedAndWarrantiesOnTx(tx, {
+      type,
+      entryRow,
+      enrichedItems,
+      productMap,
+      partyRow,
+      customerPhone,
+      date,
+      invoiceNo,
+      HttpErrorCtor: HttpError,
+    });
+  }
+
+  if (expense || targetId) {
+    await logAudit(tx, {
+      entityType: 'entry',
+      entityId: entryRow.id,
+      action: targetId ? 'update' : 'create',
+      details: { type, amount, date, expenseCategory, invoiceNo },
+    });
+  }
+
   return mapEntry(entryRow, true);
 }
 
@@ -1524,8 +1750,21 @@ export async function deleteTransaction(db, entryId) {
     if (!oldRes.rows.length) {
       throw new HttpError(404, 'Transaction not found.');
     }
-    await reverseEntryEffects(tx, oldRes.rows[0]);
+    const oldEntry = oldRes.rows[0];
+    await reverseEntryEffects(tx, oldEntry);
     await tx.query('DELETE FROM entries WHERE id = $1', [entryId]);
+    await logAudit(tx, {
+      entityType: 'entry',
+      entityId: entryId,
+      action: 'delete',
+      details: {
+        type: oldEntry.type,
+        amount: Number(oldEntry.amount),
+        date: oldEntry.date,
+        invoiceNo: oldEntry.invoice_no || '',
+        note: oldEntry.note || '',
+      },
+    });
     return { ok: true, id: entryId };
   });
 }
@@ -1537,7 +1776,7 @@ export async function getInvoiceData(db, entryId) {
   }
   const entry = mapEntry(entryRes.rows[0], true);
 
-  const [itemsRes, partyRes, settingsRes] = await Promise.all([
+  const [itemsRes, partyRes, settingsRes, warrantiesRes] = await Promise.all([
     db.query('SELECT * FROM entry_items WHERE entry_id = $1 ORDER BY seq ASC', [entryId]),
     entry.party
       ? db.query('SELECT * FROM parties WHERE id = $1', [entry.party])
@@ -1547,6 +1786,7 @@ export async function getInvoiceData(db, entryId) {
               default_state, invoice_prefix, invoice_terms, warranty_info, signature_text, invoice_thank_you
        FROM store_settings WHERE id = 1`
     ),
+    db.query('SELECT * FROM warranties WHERE entry_id = $1 ORDER BY created_at ASC', [entryId]),
   ]);
 
   const party = partyRes.rows[0] ? mapParty(partyRes.rows[0], true) : null;
@@ -1671,7 +1911,8 @@ export async function getInvoiceData(db, entryId) {
     entry.gstSummary = buildGstSummary(items);
   }
 
-  return { entry, items, party, shopSettings };
+  const warranties = warrantiesRes.rows.map((r) => mapWarranty(r));
+  return { entry, items, party, shopSettings, warranties };
 }
 
 export function validateBackupPayload(d) {

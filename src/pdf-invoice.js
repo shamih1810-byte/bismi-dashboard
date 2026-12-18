@@ -178,7 +178,7 @@ function normalizeWebUrl(url) {
   return `https://${trimmed}`;
 }
 
-export function generateInvoicePdfBuffer({ entry, items, party, shopSettings }) {
+export function generateInvoicePdfBuffer({ entry, items, party, shopSettings, warranties = [] }) {
   return new Promise((resolve, reject) => {
     try {
       const fRegular = HAS_DEJAVU ? FONT_REGULAR : 'Helvetica';
@@ -694,9 +694,19 @@ export function generateInvoicePdfBuffer({ entry, items, party, shopSettings }) 
 
       y = Math.max(ly, ry) + 12;
 
-      // Footer section: Terms, Warranty, Signature, Thank You & Website
+      // Footer section: Registered Warranties, Shop Warranty, Terms, Signature, Thank You & Website
+      const warrantyLines = Array.isArray(warranties)
+        ? warranties
+            .filter((w) => w.status !== 'Voided')
+            .map((w) => {
+              const idPart = w.imei1 || w.serialNumber ? ` (IMEI/SL: ${w.imei1 || w.serialNumber})` : '';
+              return `${w.certificateNo ? w.certificateNo + ' · ' : ''}${w.productName}${idPart}: ${w.warrantyType} (${w.warrantyDuration} ${w.warrantyUnit}) · Valid ${fmtDate(w.startDate)} to ${fmtDate(w.expiryDate)}${w.warrantyProvider ? ' · ' + w.warrantyProvider : ''}`;
+            })
+        : [];
       const termsText = entry.terms || shopSettings.invoiceTerms || '';
-      const warrantyText = shopSettings.warrantyInfo || '';
+      const warrantyText = [warrantyLines.join('\n'), shopSettings.warrantyInfo || '']
+        .filter(Boolean)
+        .join('\n');
       const signText = shopSettings.signatureText || 'Authorised Signatory';
       const thankYou =
         shopSettings.invoiceThankYou || 'Thank you for shopping with Bismillah Mobiles!';

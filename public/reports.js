@@ -24,6 +24,38 @@ const REPORT_GROUPS = [
   },
 ];
 
+let advReportState = {
+  status: 'idle',
+  error: '',
+  data: null,
+  preset: 'this_month',
+  from: '',
+  to: '',
+  tab: 'classic', // 'classic' | 'overview' | 'sales' | 'purchases' | 'expenses' | 'inventory' | 'gst'
+};
+
+async function fetchAdvancedReports(force = false) {
+  if (!force && advReportState.status === 'loading') return;
+  advReportState = { ...advReportState, status: 'loading', error: '' };
+  render();
+  try {
+    const qs = new URLSearchParams({
+      preset: advReportState.preset || 'this_month',
+      from: advReportState.from || '',
+      to: advReportState.to || '',
+    });
+    const data = await api('/api/reports/advanced?' + qs.toString());
+    advReportState = { ...advReportState, status: 'ready', error: '', data };
+  } catch (err) {
+    advReportState = {
+      ...advReportState,
+      status: 'error',
+      error: err.message || 'Could not load business reports.',
+    };
+  }
+  render();
+}
+
 function monthSalesSum(year, monthIndex) {
   const prefix = `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
   return state.entries
@@ -121,6 +153,83 @@ function buildSalesChartSvg(slots) {
   );
 }
 
+function buildMiniBarChartSvg(items, { color = '#0d84e8', secondKey = '', secondColor = '#ed1c3d', valueKey = 'value' } = {}) {
+  const safe = (items || []).slice(-8);
+  if (!safe.length) return '<div class="muted" style="font-size:12.5px;padding:10px 0">No data for this period.</div>';
+  const w = 320;
+  const h = 132;
+  const padX = 14;
+  const padBot = 24;
+  const plotH = h - 14 - padBot;
+  const maxV = Math.max(
+    ...safe.map((d) => Math.max(Number(d[valueKey] || 0), secondKey ? Number(d[secondKey] || 0) : 0)),
+    1
+  );
+  const slotW = (w - padX * 2) / safe.length;
+  const barW = secondKey ? Math.max(6, Math.min(18, slotW * 0.34)) : Math.max(10, Math.min(28, slotW * 0.55));
+
+  return (
+    '<svg class="chart-svg" style="height:138px" viewBox="0 0 ' +
+    w +
+    ' ' +
+    h +
+    '">' +
+    safe
+      .map((d, i) => {
+        const cx = padX + i * slotW + slotW / 2;
+        const v1 = Math.max(0, Number(d[valueKey] || 0));
+        const bh1 = Math.round((v1 / maxV) * plotH);
+        const y1 = 14 + plotH - bh1;
+        let bars = '';
+        if (secondKey) {
+          const v2 = Math.max(0, Number(d[secondKey] || 0));
+          const bh2 = Math.round((v2 / maxV) * plotH);
+          const y2 = 14 + plotH - bh2;
+          bars =
+            `<rect x="${(cx - barW - 1).toFixed(1)}" y="${y1}" width="${barW}" height="${bh1}" rx="3" fill="${color}"/>` +
+            `<rect x="${(cx + 1).toFixed(1)}" y="${y2}" width="${barW}" height="${bh2}" rx="3" fill="${secondColor}"/>`;
+        } else {
+          bars = `<rect x="${(cx - barW / 2).toFixed(1)}" y="${y1}" width="${barW}" height="${bh1}" rx="3" fill="${color}"/>`;
+        }
+        return (
+          bars +
+          `<text x="${cx.toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="9.5" fill="#6b7a8c">${esc(
+            String(d.label || '').slice(0, 7)
+          )}</text>`
+        );
+      })
+      .join('') +
+    '</svg>'
+  );
+}
+
+function buildPercentBarsHtml(items, { color = '#0d84e8', subFormatter } = {}) {
+  if (!items || !items.length) {
+    return '<div class="muted" style="font-size:12.5px">No records in selected period.</div>';
+  }
+  const maxVal = Math.max(...items.map((x) => Number(x.value || 0)), 1);
+  return items
+    .slice(0, 6)
+    .map((it) => {
+      const pct = Math.max(2, Math.round((Number(it.value || 0) / maxVal) * 100));
+      return (
+        '<div style="margin-bottom:8px">' +
+        '<div class="line" style="font-size:12.5px"><span>' +
+        esc(it.label) +
+        '</span><b>' +
+        esc(subFormatter ? subFormatter(it) : money(it.value)) +
+        '</b></div>' +
+        '<div style="height:7px;background:#eef3f9;border-radius:6px;overflow:hidden;margin-top:3px">' +
+        '<div style="height:100%;width:' +
+        pct +
+        '%;background:' +
+        color +
+        ';border-radius:6px"></div></div></div>'
+      );
+    })
+    .join('');
+}
+
 function renderDashboardView() {
   const now = new Date();
   const curYear = now.getFullYear();
@@ -155,7 +264,7 @@ function renderDashboardView() {
     '<section class="dash-banner">' +
     '<div class="dash-banner-text">' +
     '<h3>Store Reports</h3>' +
-    '<p>View sales, profit, cashflow, and party reports from your database records.</p>' +
+    '<p>View sales, GST, inventory, profit, and party reports from your database records.</p>' +
     '<button type="button" class="see-reports-btn" data-act="Reports">See Reports</button>' +
     '</div>' +
     '<div class="dash-banner-art" aria-hidden="true">' +
@@ -247,6 +356,535 @@ function renderDashboardView() {
   );
 }
 
+async function exportStructuredExcel(filename, columns, rows) {
+  if (typeof window !== 'undefined' && typeof window.writeXlsxFile === 'function') {
+    const schema = columns.map((col, idx) => ({
+      column: col.label,
+      type: col.type === 'number' ? Number : String,
+      value: (row) => (col.type === 'number' ? Number(row[idx] || 0) : String(row[idx] ?? '')),
+    }));
+    const blob = await window.writeXlsxFile(rows, { schema, fileName: filename });
+    if (blob) return;
+  }
+  exportExcelCsv(
+    filename.replace(/\.xlsx$/i, '.csv'),
+    [columns.map((c) => c.label), ...rows]
+  );
+}
+
+async function requestBusinessReportPdfBlob(payload) {
+  const res = await fetch('/api/reports/pdf', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error('Could not generate PDF report.');
+  return res.blob();
+}
+
+async function downloadBusinessReportPdf(payload) {
+  const blob = await requestBusinessReportPdfBlob(payload);
+  const clean = String(payload.slug || payload.reportName || 'report').replace(/[^A-Za-z0-9_-]/g, '-');
+  download(`Bismillah-Mobiles-Report-${clean}.pdf`, blob, 'application/pdf');
+}
+
+async function shareBusinessReportPdfWhatsApp(payload) {
+  const blob = await requestBusinessReportPdfBlob(payload);
+  const clean = String(payload.slug || payload.reportName || 'report').replace(/[^A-Za-z0-9_-]/g, '-');
+  const filename = `Bismillah-Mobiles-Report-${clean}.pdf`;
+  const pdfBlob = blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' });
+  if (
+    typeof File === 'function' &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.canShare === 'function' &&
+    typeof navigator.share === 'function'
+  ) {
+    const file = new File([pdfBlob], filename, { type: 'application/pdf' });
+    let ok = false;
+    try {
+      ok = Boolean(navigator.canShare({ files: [file] }));
+    } catch {}
+    if (ok) {
+      try {
+        await navigator.share({ files: [file], title: `${payload.reportName} - ${state.shop}` });
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+      }
+    }
+  }
+  download(filename, pdfBlob, 'application/pdf');
+  openForm(
+    'Attach Report PDF in WhatsApp',
+    '<p style="margin-top:0">PDF report downloaded as <b>' +
+      esc(filename) +
+      '</b>. Open WhatsApp and attach it from your Downloads folder.</p>',
+    null,
+    { infoOnly: true }
+  );
+}
+
+function printBusinessReport(payload) {
+  const printArea = document.getElementById('printArea');
+  if (!printArea) return;
+  const cols = payload.columns || [];
+  const rows = payload.rows || [];
+  printArea.innerHTML =
+    '<div style="border-bottom:2px solid #0d84e8;padding-bottom:8px;margin-bottom:12px">' +
+    '<h2 style="margin:0">' +
+    esc(state.shop || 'BISMILLAH MOBILES') +
+    '</h2>' +
+    '<div>Contact: ' +
+    esc(state.phone || '+91 9486475357') +
+    ' · Web: ' +
+    esc(state.websiteUrl || 'https://bismillahmobiles.in/') +
+    '</div>' +
+    '<div style="margin-top:6px"><b>' +
+    esc(payload.reportName) +
+    '</b> · ' +
+    esc(payload.rangeLabel || '') +
+    '</div>' +
+    '<small>Generated: ' +
+    esc(payload.generatedAtIst || new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })) +
+    '</small></div>' +
+    (payload.summaryRows?.length
+      ? '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px">' +
+        payload.summaryRows
+          .map(
+            (r) =>
+              '<div style="border:1px solid #cbd5e1;padding:6px"><div><small>' +
+              esc(r.label) +
+              '</small></div><b>' +
+              esc(r.value) +
+              '</b></div>'
+          )
+          .join('') +
+        '</div>'
+      : '') +
+    (cols.length
+      ? '<table><thead><tr>' +
+        cols.map((c) => '<th class="' + (c.align === 'right' ? 'num' : '') + '">' + esc(c.label) + '</th>').join('') +
+        '</tr></thead><tbody>' +
+        rows
+          .map(
+            (r) =>
+              '<tr>' +
+              cols
+                .map((c, idx) => '<td class="' + (c.align === 'right' ? 'num' : '') + '">' + esc(r[idx]) + '</td>')
+                .join('') +
+              '</tr>'
+          )
+          .join('') +
+        '</tbody></table>'
+      : '');
+  if (typeof window.print === 'function') window.print();
+}
+
+function buildActiveTabExportPayload() {
+  const d = advReportState.data;
+  if (!d) return null;
+  const tab = advReportState.tab;
+  const s = d.summary;
+  const base = {
+    rangeLabel: d.range?.label || 'Selected Period',
+    generatedAtIst: d.generatedAtIst,
+  };
+  if (tab === 'sales') {
+    return {
+      ...base,
+      reportName: 'Sales & Product Profit Report',
+      slug: 'sales',
+      summaryRows: [
+        { label: 'Total Sales', value: money(s.totalSales) },
+        { label: 'Net Sales (Excl. GST)', value: money(s.netSalesExclGst) },
+        { label: 'Cash Received on Sales', value: money(d.salesReports.cashSales) },
+        { label: 'Credit Sales Due', value: money(d.salesReports.creditSales) },
+      ],
+      columns: [
+        { label: 'Product', w: 2.2 },
+        { label: 'Qty', w: 0.7, align: 'right', type: 'number' },
+        { label: 'Sales (INR)', w: 1.3, align: 'right', type: 'number' },
+        { label: 'Profit (INR)', w: 1.3, align: 'right', type: 'number' },
+      ],
+      rows: (d.salesReports.productWiseProfit || []).map((p) => [
+        p.name,
+        p.qty,
+        p.salesAmount,
+        p.costMissingCount && !p.costKnownCount ? 'Cost unavailable' : p.profit,
+      ]),
+    };
+  }
+  if (tab === 'purchases') {
+    return {
+      ...base,
+      reportName: 'Purchase & Supplier Report',
+      slug: 'purchases',
+      summaryRows: [
+        { label: 'Total Purchases', value: money(s.totalPurchases) },
+        { label: 'Purchase Returns', value: money(s.purchaseReturns) },
+        { label: 'Total Payables', value: money(s.totalPayables) },
+      ],
+      columns: [
+        { label: 'Supplier', w: 2.2 },
+        { label: 'Bills', w: 0.7, align: 'right', type: 'number' },
+        { label: 'Purchases', w: 1.3, align: 'right', type: 'number' },
+        { label: 'Due', w: 1.3, align: 'right', type: 'number' },
+      ],
+      rows: (d.purchaseReports.supplierWisePurchases || []).map((sp) => [
+        sp.name,
+        sp.bills,
+        sp.amount,
+        sp.due,
+      ]),
+    };
+  }
+  if (tab === 'expenses') {
+    return {
+      ...base,
+      reportName: 'Expenses Report',
+      slug: 'expenses',
+      summaryRows: [
+        { label: 'Total Expenses', value: money(d.expenseReports.totalExpenses) },
+        { label: 'Entries', value: String((d.expenseReports.items || []).length) },
+      ],
+      columns: [
+        { label: 'Date', w: 1.1 },
+        { label: 'Category', w: 1.4 },
+        { label: 'Description', w: 2.0 },
+        { label: 'Amount', w: 1.2, align: 'right', type: 'number' },
+      ],
+      rows: (d.expenseReports.items || []).map((ex) => [
+        ex.date,
+        ex.expenseCategory || 'Miscellaneous',
+        ex.note,
+        ex.amount,
+      ]),
+    };
+  }
+  if (tab === 'inventory') {
+    return {
+      ...base,
+      reportName: 'Inventory Valuation & Stock Report',
+      slug: 'inventory',
+      summaryRows: [
+        { label: 'Total Stock Value', value: money(d.inventoryReports.stockValuation) },
+        { label: 'Low Stock Items', value: String(d.inventoryReports.lowStockProducts.length) },
+        { label: 'Out of Stock', value: String(d.inventoryReports.outOfStockProducts.length) },
+      ],
+      columns: [
+        { label: 'Product', w: 2.2 },
+        { label: 'Stock Qty', w: 0.9, align: 'right', type: 'number' },
+        { label: 'Cost', w: 1.1, align: 'right', type: 'number' },
+        { label: 'Stock Value', w: 1.3, align: 'right', type: 'number' },
+      ],
+      rows: (d.inventoryReports.currentStock || []).map((p) => [
+        p.name,
+        p.qty,
+        p.cost,
+        p.stockValue,
+      ]),
+    };
+  }
+  if (tab === 'gst') {
+    return {
+      ...base,
+      reportName: 'GST Tax Summary Report',
+      slug: 'gst',
+      summaryRows: [
+        { label: 'Sales Taxable', value: money(d.gstReports.salesGstSummary.taxable) },
+        { label: 'CGST', value: money(d.gstReports.salesGstSummary.cgst) },
+        { label: 'SGST', value: money(d.gstReports.salesGstSummary.sgst) },
+        { label: 'IGST', value: money(d.gstReports.salesGstSummary.igst) },
+      ],
+      columns: [
+        { label: 'HSN / SAC', w: 1.3 },
+        { label: 'Taxable', w: 1.3, align: 'right', type: 'number' },
+        { label: 'CGST', w: 1.0, align: 'right', type: 'number' },
+        { label: 'SGST', w: 1.0, align: 'right', type: 'number' },
+        { label: 'IGST', w: 1.0, align: 'right', type: 'number' },
+        { label: 'Total Tax', w: 1.2, align: 'right', type: 'number' },
+      ],
+      rows: (d.gstReports.hsnSummary || []).map((h) => [
+        h.hsn,
+        h.taxable,
+        h.cgst,
+        h.sgst,
+        h.igst,
+        h.totalTax,
+      ]),
+    };
+  }
+  return {
+    ...base,
+    reportName: 'Executive Business Summary',
+    slug: 'summary',
+    summaryRows: [
+      { label: 'Total Sales', value: money(s.totalSales) },
+      { label: 'Total Purchases', value: money(s.totalPurchases) },
+      { label: 'COGS', value: money(s.costOfGoodsSold) },
+      { label: 'Gross Profit', value: money(s.grossProfit) },
+      { label: 'Expenses', value: money(s.totalExpenses) },
+      { label: 'Net Profit', value: money(s.netProfit) },
+    ],
+    columns: [
+      { label: 'Metric', w: 2.5 },
+      { label: 'Amount / Value', w: 1.5, align: 'right' },
+    ],
+    rows: [
+      ['Total Sales', money(s.totalSales)],
+      ['Sales Returns', money(s.salesReturns)],
+      ['Net Sales (Excl. GST)', money(s.netSalesExclGst)],
+      ['Cost of Goods Sold', money(s.costOfGoodsSold)],
+      ['Gross Profit', money(s.grossProfit)],
+      ['Operating Expenses', money(s.totalExpenses)],
+      ['Net Profit', money(s.netProfit)],
+      ['Total Purchases', money(s.totalPurchases)],
+      ['Purchase Returns', money(s.purchaseReturns)],
+      ['Payments Received', money(s.totalPaymentsReceived)],
+      ['Payments Made', money(s.totalPaymentsMade)],
+      ['Receivables', money(s.totalReceivables)],
+      ['Payables', money(s.totalPayables)],
+      ['Closing Stock Value', money(s.stockValue)],
+    ],
+  };
+}
+
+function renderAdvancedReportBody() {
+  if (advReportState.status === 'idle') {
+    fetchAdvancedReports();
+    return '<div class="empty card">Loading business analytics…</div>';
+  }
+  if (advReportState.status === 'loading' && !advReportState.data) {
+    return '<div class="empty card">Calculating reports…</div>';
+  }
+  if (advReportState.status === 'error' && !advReportState.data) {
+    return (
+      '<div class="card"><h3>Could not load report</h3><p class="err">' +
+      esc(advReportState.error) +
+      '</p><button type="button" class="primary" id="advRepRetryBtn">Retry</button></div>'
+    );
+  }
+  const d = advReportState.data;
+  if (!d) return '';
+  const s = d.summary;
+  const tab = advReportState.tab;
+
+  const exportBar =
+    '<div class="btn-row" style="margin:0">' +
+    '<button type="button" class="primary" id="advPdfBtn">Download PDF</button>' +
+    '<button type="button" id="advXlsBtn">Export Excel</button>' +
+    '<button type="button" id="advPrintBtn">Print</button>' +
+    '<button type="button" style="background:#169c51;color:#fff;border-color:transparent" id="advWaPdfBtn">Share WhatsApp</button>' +
+    '</div>';
+
+  if (tab === 'overview') {
+    return (
+      exportBar +
+      '<div class="kpi-grid">' +
+      '<div class="kpi-box"><small>Total Sales</small><b>' + money(s.totalSales) + '</b></div>' +
+      '<div class="kpi-box"><small>Total Purchases</small><b>' + money(s.totalPurchases) + '</b></div>' +
+      '<div class="kpi-box"><small>Sales Returns</small><b>' + money(s.salesReturns) + '</b></div>' +
+      '<div class="kpi-box"><small>Purchase Returns</small><b>' + money(s.purchaseReturns) + '</b></div>' +
+      '<div class="kpi-box"><small>COGS</small><b>' + money(s.costOfGoodsSold) + '</b></div>' +
+      '<div class="kpi-box"><small>Gross Profit</small><b class="' + (s.grossProfit >= 0 ? 'green' : 'danger') + '">' + money(s.grossProfit) + '</b></div>' +
+      '<div class="kpi-box"><small>Expenses</small><b class="danger">' + money(s.totalExpenses) + '</b></div>' +
+      '<div class="kpi-box"><small>Net Profit</small><b class="' + (s.netProfit >= 0 ? 'green' : 'danger') + '">' + money(s.netProfit) + '</b></div>' +
+      '<div class="kpi-box"><small>Payments Received</small><b class="green">' + money(s.totalPaymentsReceived) + '</b></div>' +
+      '<div class="kpi-box"><small>Payments Made</small><b>' + money(s.totalPaymentsMade) + '</b></div>' +
+      '<div class="kpi-box"><small>Receivables</small><b class="green">' + money(s.totalReceivables) + '</b></div>' +
+      '<div class="kpi-box"><small>Payables</small><b class="danger">' + money(s.totalPayables) + '</b></div>' +
+      '<div class="kpi-box"><small>Stock Value</small><b>' + money(s.stockValue) + '</b></div>' +
+      '<div class="kpi-box"><small>Transactions</small><b>' + s.transactionCount + '</b></div>' +
+      '</div>' +
+      (s.missingCostCount
+        ? '<div class="notice"><b>Note:</b> Gross &amp; Net Profit exclude ' +
+          s.missingCostCount +
+          ' older sale bill(s) with <span class="tag-warn">Cost unavailable</span>. Cashflow (' +
+          money(s.cashflow.netCashflow) +
+          ' net) is tracked separately from Profit.</div>'
+        : '<div class="notice"><b>Cash Flow vs Profit:</b> Cashflow In ' +
+          money(s.cashflow.inflow) +
+          ' / Out ' +
+          money(s.cashflow.outflow) +
+          ' (Net ' +
+          money(s.cashflow.netCashflow) +
+          ') · Gross Profit = Net Sales Excl. GST − COGS.</div>') +
+      '<div class="chart-card"><h3>Daily Sales Trend</h3>' +
+      buildMiniBarChartSvg(d.charts.dailySales, { color: '#0d84e8' }) +
+      '</div>' +
+      '<div class="chart-card"><h3>Monthly Sales vs Purchases</h3>' +
+      buildMiniBarChartSvg(d.charts.monthlySales, { valueKey: 'sales', secondKey: 'purchases', color: '#0c9b6e', secondColor: '#0d84e8' }) +
+      '</div>' +
+      '<div class="chart-card"><h3>Revenue vs Profit</h3>' +
+      buildMiniBarChartSvg(d.charts.revenueAndProfit, { valueKey: 'revenue', secondKey: 'profit', color: '#0d84e8', secondColor: '#0c9b6e' }) +
+      '</div>' +
+      '<div class="chart-card"><h3>Expense Categories</h3>' +
+      buildPercentBarsHtml(d.charts.expenseCategories, { color: '#ed1c3d' }) +
+      '</div>' +
+      '<div class="chart-card"><h3>Top-Selling Products</h3>' +
+      buildPercentBarsHtml(d.charts.topProducts, { color: '#0c9b6e', subFormatter: (it) => `${it.qty} sold · ${money(it.value)}` }) +
+      '</div>' +
+      '<div class="chart-card"><h3>Payment Methods</h3>' +
+      buildPercentBarsHtml(d.charts.paymentMethods, { color: '#0d84e8' }) +
+      '</div>'
+    );
+  }
+
+  if (tab === 'sales') {
+    const sr = d.salesReports;
+    return (
+      exportBar +
+      '<div class="card">' +
+      '<div class="line"><span>Cash Received Sales</span><b class="green">' + money(sr.cashSales) + '</b></div>' +
+      '<div class="line" style="margin-top:6px"><span>Credit Due Sales</span><b class="danger">' + money(sr.creditSales) + '</b></div>' +
+      '</div>' +
+      '<div class="card"><h3>Product-Wise Sales &amp; Profit</h3>' +
+      (sr.productWiseProfit.length
+        ? '<table class="report-table"><thead><tr><th>Product</th><th class="num">Qty</th><th class="num">Sales</th><th class="num">Profit</th></tr></thead><tbody>' +
+          sr.productWiseProfit
+            .map(
+              (p) =>
+                '<tr><td>' + esc(p.name) + '</td><td class="num">' + p.qty + '</td><td class="num">' + money(p.salesAmount) + '</td><td class="num">' +
+                (p.costKnownCount ? money(p.profit) : '<span class="tag-warn">Cost unavailable</span>') +
+                '</td></tr>'
+            )
+            .join('') +
+          '</tbody></table>'
+        : '<div class="muted">No sales in this period.</div>') +
+      '</div>' +
+      '<div class="card"><h3>Category-Wise Sales</h3>' +
+      (sr.categoryWiseSales.length
+        ? '<table class="report-table"><thead><tr><th>Category</th><th class="num">Qty</th><th class="num">Sales</th></tr></thead><tbody>' +
+          sr.categoryWiseSales.map((c) => '<tr><td>' + esc(c.category) + '</td><td class="num">' + c.qty + '</td><td class="num">' + money(c.amount) + '</td></tr>').join('') +
+          '</tbody></table>'
+        : '<div class="muted">No category sales.</div>') +
+      '</div>' +
+      '<div class="card"><h3>Customer-Wise Sales</h3>' +
+      (sr.customerWiseSales.length
+        ? '<table class="report-table"><thead><tr><th>Customer</th><th class="num">Bills</th><th class="num">Total</th></tr></thead><tbody>' +
+          sr.customerWiseSales.map((c) => '<tr><td>' + esc(c.name) + '</td><td class="num">' + c.bills + '</td><td class="num">' + money(c.amount) + '</td></tr>').join('') +
+          '</tbody></table>'
+        : '<div class="muted">No customer sales.</div>') +
+      '</div>'
+    );
+  }
+
+  if (tab === 'purchases') {
+    const pr = d.purchaseReports;
+    return (
+      exportBar +
+      '<div class="card"><h3>Supplier-Wise Purchases</h3>' +
+      (pr.supplierWisePurchases.length
+        ? '<table class="report-table"><thead><tr><th>Supplier</th><th class="num">Bills</th><th class="num">Total</th><th class="num">Due</th></tr></thead><tbody>' +
+          pr.supplierWisePurchases.map((sp) => '<tr><td>' + esc(sp.name) + '</td><td class="num">' + sp.bills + '</td><td class="num">' + money(sp.amount) + '</td><td class="num">' + money(sp.due) + '</td></tr>').join('') +
+          '</tbody></table>'
+        : '<div class="muted">No purchases in this period.</div>') +
+      '</div>' +
+      '<div class="card"><h3>Product-Wise Purchases</h3>' +
+      (pr.productWisePurchases.length
+        ? '<table class="report-table"><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Amount</th></tr></thead><tbody>' +
+          pr.productWisePurchases.map((pp) => '<tr><td>' + esc(pp.name) + '</td><td class="num">' + pp.qty + '</td><td class="num">' + money(pp.amount) + '</td></tr>').join('') +
+          '</tbody></table>'
+        : '<div class="muted">No product purchases.</div>') +
+      '</div>' +
+      '<div class="card"><h3>Outstanding Supplier Payables</h3>' +
+      (pr.outstandingSupplierBalances.length
+        ? '<table class="report-table"><thead><tr><th>Supplier</th><th class="num">Payable</th></tr></thead><tbody>' +
+          pr.outstandingSupplierBalances.map((sb) => '<tr><td>' + esc(sb.name) + '</td><td class="num danger">' + money(sb.payable) + '</td></tr>').join('') +
+          '</tbody></table>'
+        : '<div class="muted">No outstanding supplier balances.</div>') +
+      '</div>'
+    );
+  }
+
+  if (tab === 'expenses') {
+    const er = d.expenseReports;
+    return (
+      exportBar +
+      '<div class="card"><div class="line"><span>Total Expenses</span><b class="danger">' +
+      money(er.totalExpenses) +
+      '</b></div><div style="margin-top:10px">' +
+      buildPercentBarsHtml(er.categories.map((c) => ({ label: c.category, value: c.amount })), { color: '#ed1c3d' }) +
+      '</div></div>' +
+      '<div class="card"><h3>Expense Entries</h3>' +
+      (er.items.length
+        ? '<table class="report-table"><thead><tr><th>Date</th><th>Category / Note</th><th class="num">Amount</th></tr></thead><tbody>' +
+          er.items.map((ex) => '<tr><td>' + esc(shortDate(ex.date)) + '</td><td><b>' + esc(ex.expenseCategory || 'Expense') + '</b><br><small class="muted">' + esc(ex.note) + '</small></td><td class="num danger">' + money(ex.amount) + '</td></tr>').join('') +
+          '</tbody></table>'
+        : '<div class="muted">No expenses in this period.</div>') +
+      '</div>'
+    );
+  }
+
+  if (tab === 'inventory') {
+    const ir = d.inventoryReports;
+    return (
+      exportBar +
+      '<div class="kpi-grid">' +
+      '<div class="kpi-box"><small>Total Stock Value</small><b>' + money(ir.stockValuation) + '</b></div>' +
+      '<div class="kpi-box"><small>Low Stock</small><b style="color:#b45309">' + ir.lowStockProducts.length + '</b></div>' +
+      '<div class="kpi-box"><small>Out of Stock</small><b>' + ir.outOfStockProducts.length + '</b></div>' +
+      '<div class="kpi-box"><small>Negative Stock</small><b class="danger">' + ir.negativeStockWarnings.length + '</b></div>' +
+      '</div>' +
+      (ir.negativeStockWarnings.length
+        ? '<div class="err"><b>Negative Stock Warning:</b> ' + ir.negativeStockWarnings.map((p) => `${esc(p.name)} (${p.qty})`).join(', ') + '</div>'
+        : '') +
+      '<div class="card"><h3>Fast &amp; Slow Moving Items</h3>' +
+      '<div class="muted" style="font-size:12.5px">Fast Moving: ' +
+      (ir.fastMovingProducts.map((p) => `${esc(p.name)} (${p.soldInPeriod})`).join(', ') || 'None yet') +
+      '</div><div class="muted" style="font-size:12.5px;margin-top:6px">Slow Moving (unsold stock): ' +
+      (ir.slowMovingProducts.map((p) => `${esc(p.name)} (${p.qty})`).join(', ') || 'None') +
+      '</div></div>' +
+      '<div class="card"><h3>Current Stock &amp; Valuation</h3>' +
+      (ir.currentStock.length
+        ? '<table class="report-table"><thead><tr><th>Item</th><th class="num">Stock</th><th class="num">Value</th></tr></thead><tbody>' +
+          ir.currentStock.map((p) => '<tr><td>' + esc(p.name) + '</td><td class="num ' + stockColorClass(p.qty) + '">' + p.qty + '</td><td class="num">' + money(p.stockValue) + '</td></tr>').join('') +
+          '</tbody></table>'
+        : '<div class="muted">No products yet.</div>') +
+      '</div>' +
+      '<div class="card"><h3>Serialized IMEI / Serial Inventory (' + ir.serializedInventory.length + ')</h3>' +
+      (ir.serializedInventory.length
+        ? '<table class="report-table"><thead><tr><th>Item / IMEI</th><th>Party</th><th>Status</th></tr></thead><tbody>' +
+          ir.serializedInventory.slice(0, 30).map((u) => '<tr><td><b>' + esc(u.productName) + '</b><br><small class="muted">' + esc(u.imei1 || u.serialNumber) + '</small></td><td><small>' + esc(u.customerName || u.supplierName || '—') + '</small></td><td>' + esc(u.status) + '</td></tr>').join('') +
+          '</tbody></table>'
+        : '<div class="muted">No serialized units recorded.</div>') +
+      '</div>'
+    );
+  }
+
+  if (tab === 'gst') {
+    const gr = d.gstReports;
+    return (
+      exportBar +
+      '<div class="card"><h3>Sales GST Summary</h3>' +
+      '<div class="line"><span>Taxable Sales</span><b>' + money(gr.salesGstSummary.taxable) + '</b></div>' +
+      '<div class="line" style="margin-top:6px"><span>CGST / SGST / IGST</span><b>' + money(gr.salesGstSummary.cgst) + ' / ' + money(gr.salesGstSummary.sgst) + ' / ' + money(gr.salesGstSummary.igst) + '</b></div>' +
+      '<div class="line" style="margin-top:6px"><b>Total Sales GST</b><b>' + money(gr.salesGstSummary.totalTax) + '</b></div>' +
+      '</div>' +
+      '<div class="card"><h3>Purchase GST Summary</h3>' +
+      '<div class="line"><span>Taxable Purchases</span><b>' + money(gr.purchaseGstSummary.taxable) + '</b></div>' +
+      '<div class="line" style="margin-top:6px"><b>Total Purchase GST</b><b>' + money(gr.purchaseGstSummary.totalTax) + '</b></div>' +
+      '</div>' +
+      '<div class="card"><h3>HSN-Wise GST Summary</h3>' +
+      (gr.hsnSummary.length
+        ? '<table class="report-table"><thead><tr><th>HSN</th><th class="num">Taxable</th><th class="num">Total Tax</th></tr></thead><tbody>' +
+          gr.hsnSummary.map((h) => '<tr><td>' + esc(h.hsn) + '</td><td class="num">' + money(h.taxable) + '</td><td class="num">' + money(h.totalTax) + '</td></tr>').join('') +
+          '</tbody></table>'
+        : '<div class="muted">No GST records in this period.</div>') +
+      '</div>' +
+      '<div class="card"><h3>GST Rate-Wise Summary</h3>' +
+      (gr.rateSummary.length
+        ? '<table class="report-table"><thead><tr><th>Rate %</th><th class="num">Taxable</th><th class="num">Tax</th></tr></thead><tbody>' +
+          gr.rateSummary.map((r) => '<tr><td>' + r.rate + '%</td><td class="num">' + money(r.taxable) + '</td><td class="num">' + money(r.totalTax) + '</td></tr>').join('') +
+          '</tbody></table>'
+        : '<div class="muted">No rate summary data.</div>') +
+      '</div>'
+    );
+  }
+  return '';
+}
+
 function renderReportsView() {
   const q = String(reportSearch || '').trim().toLowerCase();
   const groupsHtml = REPORT_GROUPS.map((g) => {
@@ -274,7 +912,64 @@ function renderReportsView() {
     .filter(Boolean)
     .join('');
 
+  const dateFilterBar =
+    '<div class="card" style="padding:10px 12px">' +
+    '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+    [
+      ['today', 'Today'],
+      ['yesterday', 'Yesterday'],
+      ['this_week', 'This Week'],
+      ['this_month', 'This Month'],
+      ['last_month', 'Last Month'],
+      ['this_fy', 'This Financial Year'],
+      ['custom', 'Custom'],
+    ]
+      .map(
+        ([p, lbl]) =>
+          '<button type="button" class="chip ' +
+          (advReportState.preset === p ? 'active' : '') +
+          '" data-rep-preset="' +
+          p +
+          '">' +
+          lbl +
+          '</button>'
+      )
+      .join('') +
+    '</div>' +
+    (advReportState.preset === 'custom'
+      ? '<div class="grid-2" style="margin-top:8px">' +
+        '<label style="margin:0">From<input type="date" id="repCustomFrom" value="' + esc(advReportState.from) + '"></label>' +
+        '<label style="margin:0">To<input type="date" id="repCustomTo" value="' + esc(advReportState.to) + '"></label>' +
+        '</div><button type="button" class="primary" id="repApplyCustomBtn" style="margin-top:8px;width:100%">Apply Date Range</button>'
+      : '') +
+    '</div>';
+
+  const tabsBar =
+    '<div class="rep-tabs">' +
+    [
+      ['classic', 'All Reports'],
+      ['overview', 'Dashboard & Charts'],
+      ['sales', 'Sales Reports'],
+      ['purchases', 'Purchase Reports'],
+      ['expenses', 'Expenses'],
+      ['inventory', 'Inventory Reports'],
+      ['gst', 'GST Reports'],
+    ]
+      .map(
+        ([k, lbl]) =>
+          '<button type="button" class="' +
+          (advReportState.tab === k ? 'active' : '') +
+          '" data-rep-tab="' +
+          k +
+          '">' +
+          lbl +
+          '</button>'
+      )
+      .join('') +
+    '</div>';
+
   return (
+    tabsBar +
     (reportSearchOpen
       ? '<div class="search-wrap">' +
         '<label class="search-field-label" for="repSearchInput">Search reports</label>' +
@@ -285,7 +980,7 @@ function renderReportsView() {
         '"></div></div>'
       : '') +
     '<div class="reports-wrap">' +
-    (!state.reportsTutorialDismissed
+    (!state.reportsTutorialDismissed && advReportState.tab === 'classic'
       ? '<section class="tut-card">' +
         '<div class="tut-top">' +
         '<div class="tut-play">' +
@@ -298,9 +993,74 @@ function renderReportsView() {
         '<button type="button" class="tut-watch" data-act="watchTutorial">WATCH NOW</button>' +
         '</div></section>'
       : '') +
-    (groupsHtml || '<div class="empty card">No matching reports.</div>') +
+    (advReportState.tab === 'classic'
+      ? groupsHtml || '<div class="empty card">No matching reports.</div>'
+      : dateFilterBar + renderAdvancedReportBody()) +
     '</div>'
   );
+}
+
+function bindReportsViewEvents() {
+  const qsa = (sel) => (typeof document.querySelectorAll === 'function' ? document.querySelectorAll(sel) : []);
+  qsa('[data-rep-tab]').forEach((b) => {
+    b.onclick = () => {
+      advReportState.tab = b.dataset.repTab;
+      if (advReportState.tab !== 'classic' && !advReportState.data) {
+        fetchAdvancedReports(true);
+      } else {
+        render();
+      }
+    };
+  });
+  qsa('[data-rep-preset]').forEach((b) => {
+    b.onclick = () => {
+      advReportState.preset = b.dataset.repPreset;
+      if (advReportState.preset !== 'custom') {
+        fetchAdvancedReports(true);
+      } else {
+        render();
+      }
+    };
+  });
+  const applyCustom = document.getElementById('repApplyCustomBtn');
+  if (applyCustom) {
+    applyCustom.onclick = () => {
+      advReportState.from = document.getElementById('repCustomFrom')?.value || '';
+      advReportState.to = document.getElementById('repCustomTo')?.value || '';
+      fetchAdvancedReports(true);
+    };
+  }
+  const retry = document.getElementById('advRepRetryBtn');
+  if (retry) retry.onclick = () => fetchAdvancedReports(true);
+
+  const pdfBtn = document.getElementById('advPdfBtn');
+  if (pdfBtn) {
+    pdfBtn.onclick = () => {
+      const pl = buildActiveTabExportPayload();
+      if (pl) downloadBusinessReportPdf(pl).catch((err) => alert(err.message));
+    };
+  }
+  const xlsBtn = document.getElementById('advXlsBtn');
+  if (xlsBtn) {
+    xlsBtn.onclick = () => {
+      const pl = buildActiveTabExportPayload();
+      if (pl) exportStructuredExcel(`Bismillah-Mobiles-${pl.slug}.xlsx`, pl.columns, pl.rows);
+    };
+  }
+  const prnBtn = document.getElementById('advPrintBtn');
+  if (prnBtn) {
+    prnBtn.onclick = () => {
+      const pl = buildActiveTabExportPayload();
+      if (pl) printBusinessReport(pl);
+    };
+  }
+  const waBtn = document.getElementById('advWaPdfBtn');
+  if (waBtn) {
+    waBtn.onclick = () => {
+      const pl = buildActiveTabExportPayload();
+      if (pl) shareBusinessReportPdfWhatsApp(pl).catch((err) => alert(err.message));
+    };
+  }
 }
 
 function openReportsTutorialModal() {
@@ -308,7 +1068,7 @@ function openReportsTutorialModal() {
     'Reports Walkthrough',
     '<div class="notice"><b>1. Transaction Reports</b><br>Sale Report, Purchase Report, Day Book, All Transactions, and Cashflow track every bill, payment, and shop expense directly from your PostgreSQL ledger.</div>' +
       '<div class="notice"><b>2. Profit &amp; Balance Sheet</b><br>Bill Wise Profit, Profit &amp; Loss, and Party Wise Profit &amp; Loss calculate profit using the item purchase cost captured when the sale is recorded. Older sales without a recorded purchase cost are clearly marked <b>Cost unavailable</b>.</div>' +
-      '<div class="notice"><b>3. Party Reports</b><br>Use Party Statement, All Parties Report, Party Report by Items, and Sale/Purchase by Party to inspect balances, item volumes, and export CSV statements.</div>',
+      '<div class="notice"><b>3. Party Reports</b><br>Use Party Statement, All Parties Report, Party Report by Items, and Sale/Purchase by Party to inspect balances, item volumes, and export CSV/Excel/PDF statements.</div>',
     null,
     { infoOnly: true }
   );
@@ -324,12 +1084,14 @@ function saleEntryCostInfo(e) {
       totalCost += Number(it.unitCost) * Number(it.qty || 1);
     }
     totalCost = Math.round(totalCost * 100) / 100;
-    return { known: true, cost: totalCost, profit: Math.round((e.amount - totalCost) * 100) / 100 };
+    const netExcl = Number(e.taxableTotal || 0) > 0 ? Number(e.taxableTotal) : Math.round((e.amount - Number(e.taxTotal || 0)) * 100) / 100;
+    return { known: true, cost: totalCost, profit: Math.round((netExcl - totalCost) * 100) / 100 };
   }
   if (e.unitCost !== null && e.unitCost !== undefined && Number.isFinite(Number(e.unitCost))) {
     const qty = Number(e.qty || 1);
     const totalCost = Math.round(Number(e.unitCost) * qty * 100) / 100;
-    return { known: true, cost: totalCost, profit: Math.round((e.amount - totalCost) * 100) / 100 };
+    const netExcl = Number(e.taxableTotal || 0) > 0 ? Number(e.taxableTotal) : Math.round((e.amount - Number(e.taxTotal || 0)) * 100) / 100;
+    return { known: true, cost: totalCost, profit: Math.round((netExcl - totalCost) * 100) / 100 };
   }
   return { known: false, cost: null, profit: null };
 }
@@ -390,7 +1152,7 @@ function renderReportDetailView() {
       .map((e) => {
         const info = saleEntryCostInfo(e);
         if (info.known) {
-          knownSales += e.amount;
+          knownSales += Number(e.taxableTotal || e.amount - Number(e.taxTotal || 0));
           knownCost += info.cost;
         } else {
           missingCount += 1;
@@ -450,7 +1212,7 @@ function renderReportDetailView() {
     for (const e of sales) {
       const info = saleEntryCostInfo(e);
       if (info.known) {
-        knownSales += e.amount;
+        knownSales += Number(e.taxableTotal || e.amount - Number(e.taxTotal || 0));
         knownCost += info.cost;
       } else {
         missingCount += 1;
@@ -600,7 +1362,7 @@ function renderReportDetailView() {
         for (const s of pSales) {
           const info = saleEntryCostInfo(s);
           if (info.known) {
-            knownSale += s.amount;
+            knownSale += Number(s.taxableTotal || s.amount - Number(s.taxTotal || 0));
             knownCost += info.cost;
           } else {
             missing += 1;
@@ -742,7 +1504,9 @@ function renderReportDetailView() {
 
   return (
     '<div class="pad" style="padding-bottom:0">' +
-    '<div class="line"><span class="muted">Live PostgreSQL Report</span>' +
+    '<div class="line"><span class="muted">Live PostgreSQL Report · ' +
+    esc(meta.label) +
+    '</span>' +
     btn('Export CSV', 'export', 'primary') +
     '</div></div>' +
     bodyHtml

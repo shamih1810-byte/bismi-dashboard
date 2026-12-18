@@ -191,9 +191,12 @@ test('fresh DB has no screenshot names or sample amounts', async () => {
   const stateRes = await fetch(`${baseUrl}/api/state`, { headers: { Cookie: cookie } });
   const state = await stateRes.json();
 
-  assert.equal(state.shop, 'Bismillah Mobiles');
+  assert.equal(state.shop, 'BISMILLAH MOBILES');
   assert.equal(state.email, '');
-  assert.equal(state.phone, '');
+  assert.equal(state.phone, '+91 9486475357');
+  assert.equal(state.websiteUrl, 'https://bismillahmobiles.in/');
+  assert.equal(state.gstin, '');
+  assert.equal(state.shopAddress, '');
   assert.equal(state.products.length, 0);
   assert.equal(state.parties.length, 0);
   assert.equal(state.entries.length, 0);

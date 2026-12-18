@@ -22,6 +22,7 @@
   ],
   "license": "ISC",
   "dependencies": {
+    "dejavu-fonts-ttf": "^2.37.3",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
     "pdfkit": "^0.21.0",

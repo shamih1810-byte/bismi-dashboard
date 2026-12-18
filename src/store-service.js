@@ -37,9 +37,71 @@ const VALID_CHANNELS = new Set([
   'Partial',
 ]);
 const ID_PATTERN = /^[\w-]+$/;
+const DEFAULT_SHOP_NAME = 'BISMILLAH MOBILES';
+const DEFAULT_SHOP_PHONE = '+91 9486475357';
+const DEFAULT_WEBSITE_URL = 'https://bismillahmobiles.in/';
+const DEFAULT_THANK_YOU = 'Thank you for shopping with Bismillah Mobiles!';
 
 function round2(n) {
   return Math.round(Number(n) * 100) / 100;
+}
+
+function nowTimeIndia() {
+  try {
+    return new Date().toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+  } catch {
+    return new Date().toTimeString().slice(0, 5);
+  }
+}
+
+function normalizeStateName(val) {
+  return String(val || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function normalizeInvoicePrefix(raw) {
+  const clean = String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9/-]/g, '')
+    .slice(0, 12);
+  return clean || 'INV';
+}
+
+function buildGstSummary(items) {
+  const buckets = new Map();
+  for (const it of items) {
+    const rate = round2(Number(it.taxRate || 0));
+    const key = String(rate);
+    const cur = buckets.get(key) || {
+      taxRate: rate,
+      taxableAmount: 0,
+      cgstRate: round2(Number(it.cgstRate || 0)),
+      cgstAmount: 0,
+      sgstRate: round2(Number(it.sgstRate || 0)),
+      sgstAmount: 0,
+      igstRate: round2(Number(it.igstRate || 0)),
+      igstAmount: 0,
+      totalTax: 0,
+    };
+    cur.taxableAmount = round2(cur.taxableAmount + Number(it.taxableAmount || 0));
+    cur.cgstAmount = round2(cur.cgstAmount + Number(it.cgstAmount || 0));
+    cur.sgstAmount = round2(cur.sgstAmount + Number(it.sgstAmount || 0));
+    cur.igstAmount = round2(cur.igstAmount + Number(it.igstAmount || 0));
+    cur.totalTax = round2(cur.totalTax + Number(it.taxAmount || 0));
+    if (Number(it.cgstRate || 0) > 0) cur.cgstRate = round2(Number(it.cgstRate));
+    if (Number(it.sgstRate || 0) > 0) cur.sgstRate = round2(Number(it.sgstRate));
+    if (Number(it.igstRate || 0) > 0) cur.igstRate = round2(Number(it.igstRate));
+    buckets.set(key, cur);
+  }
+  return [...buckets.values()].sort((a, b) => a.taxRate - b.taxRate);
 }
 
 function todayIso() {
@@ -104,6 +166,7 @@ function mapProduct(row) {
     serial: row.serial,
     basis: row.basis,
     photo: row.photo,
+    taxRate: Number(row.tax_rate ?? 0),
     mrp: Number(row.mrp ?? 0),
     quality: row.quality || '',
     customFields: parseJsonField(row.custom_fields, {}),
@@ -123,6 +186,8 @@ function mapParty(row, includeBalance = true) {
     base.group = row.party_group || 'General';
     base.email = row.email || '';
     base.address = row.address || '';
+    base.gstin = row.gstin || '';
+    base.state = row.state || '';
   }
   return base;
 }
@@ -162,6 +227,19 @@ function mapEntry(row, includeDetails = false) {
     entry.cashDelta = Number(row.cash_delta ?? 0);
     entry.bankDelta = Number(row.bank_delta ?? 0);
     entry.customerPhone = row.customer_phone || '';
+    entry.entryTime = row.entry_time || '';
+    entry.customerAddress = row.customer_address || '';
+    entry.customerGstin = row.customer_gstin || '';
+    entry.gstRegistered =
+      row.gst_registered_snapshot === null || row.gst_registered_snapshot === undefined
+        ? null
+        : Boolean(row.gst_registered_snapshot);
+    entry.taxableTotal = Number(row.taxable_total ?? 0);
+    entry.cgstTotal = Number(row.cgst_total ?? 0);
+    entry.sgstTotal = Number(row.sgst_total ?? 0);
+    entry.igstTotal = Number(row.igst_total ?? 0);
+    entry.roundOff = Number(row.round_off ?? 0);
+    entry.gstSummary = parseJsonField(row.gst_summary_json, []);
   }
   return entry;
 }
@@ -221,8 +299,9 @@ export async function getStoreState(db) {
   const [settingsRes, accountsRes, productsRes, partiesRes, entriesRes, logsRes] =
     await Promise.all([
       db.query(
-        `SELECT shop_name, email, phone, reports_tutorial_dismissed, next_invoice_seq, next_bill_seq,
-                default_state, item_field_config, shop_address, website_url, gstin, invoice_terms, invoice_thank_you
+        `SELECT shop_name, shop_logo, email, phone, reports_tutorial_dismissed, next_invoice_seq, next_bill_seq,
+                default_state, item_field_config, shop_address, website_url, gst_registered, gstin,
+                invoice_prefix, invoice_terms, warranty_info, signature_text, invoice_thank_you
          FROM store_settings WHERE id = 1`
       ),
       db.query('SELECT id, balance FROM accounts'),
@@ -233,19 +312,23 @@ export async function getStoreState(db) {
     ]);
 
   const settings = settingsRes.rows[0] || {};
-  const shop = settings.shop_name || 'Bismillah Mobiles';
+  const shop = settings.shop_name || DEFAULT_SHOP_NAME;
+  const shopLogo = settings.shop_logo || '';
   const email = settings.email || '';
-  const phone = settings.phone || '';
+  const phone = settingsRes.rows.length ? settings.phone || '' : DEFAULT_SHOP_PHONE;
   const reportsTutorialDismissed = Boolean(settings.reports_tutorial_dismissed);
   const nextInvoiceSeq = Number(settings.next_invoice_seq || 1);
   const nextBillSeq = Number(settings.next_bill_seq || 1);
   const defaultState = settings.default_state || '';
   const shopAddress = settings.shop_address || '';
-  const websiteUrl = settings.website_url || '';
+  const websiteUrl = settingsRes.rows.length ? settings.website_url || '' : DEFAULT_WEBSITE_URL;
+  const gstRegistered = Boolean(settings.gst_registered);
   const gstin = settings.gstin || '';
+  const invoicePrefix = normalizeInvoicePrefix(settings.invoice_prefix);
   const invoiceTerms = settings.invoice_terms || '';
-  const invoiceThankYou =
-    settings.invoice_thank_you || 'Thank you for shopping with Bismillah Mobiles!';
+  const warrantyInfo = settings.warranty_info || '';
+  const signatureText = settings.signature_text || 'Authorised Signatory';
+  const invoiceThankYou = settings.invoice_thank_you || DEFAULT_THANK_YOU;
   const itemFieldConfig = parseJsonField(settings.item_field_config, {
     batch: true,
     serial: true,
@@ -264,6 +347,7 @@ export async function getStoreState(db) {
 
   return {
     shop,
+    shopLogo,
     email,
     phone,
     reportsTutorialDismissed,
@@ -272,8 +356,12 @@ export async function getStoreState(db) {
     defaultState,
     shopAddress,
     websiteUrl,
+    gstRegistered,
     gstin,
+    invoicePrefix,
     invoiceTerms,
+    warrantyInfo,
+    signatureText,
     invoiceThankYou,
     itemFieldConfig,
     products,
@@ -295,9 +383,10 @@ export async function exportBackup(db) {
   ]);
 
   return {
-    shop: settingsRes.rows[0]?.shop_name || 'Bismillah Mobiles',
+    shop: settingsRes.rows[0]?.shop_name || DEFAULT_SHOP_NAME,
     products: productsRes.rows.map((r) => {
       const p = mapProduct(r);
+      delete p.taxRate;
       delete p.mrp;
       delete p.quality;
       delete p.customFields;
@@ -311,28 +400,39 @@ export async function exportBackup(db) {
 
 export async function updateSettings(db, input = {}) {
   const curRes = await db.query(
-    `SELECT shop_name, email, phone, reports_tutorial_dismissed, default_state, item_field_config,
-            shop_address, website_url, gstin, invoice_terms, invoice_thank_you
+    `SELECT shop_name, shop_logo, email, phone, reports_tutorial_dismissed, default_state, item_field_config,
+            shop_address, website_url, gst_registered, gstin, invoice_prefix, invoice_terms,
+            warranty_info, signature_text, invoice_thank_you
      FROM store_settings WHERE id = 1`
   );
   const cur = curRes.rows[0] || {
-    shop_name: 'Bismillah Mobiles',
+    shop_name: DEFAULT_SHOP_NAME,
+    shop_logo: '',
     email: '',
-    phone: '',
+    phone: DEFAULT_SHOP_PHONE,
     reports_tutorial_dismissed: false,
     default_state: '',
     shop_address: '',
-    website_url: '',
+    website_url: DEFAULT_WEBSITE_URL,
+    gst_registered: false,
     gstin: '',
+    invoice_prefix: 'INV',
     invoice_terms: '',
-    invoice_thank_you: 'Thank you for shopping with Bismillah Mobiles!',
+    warranty_info: '',
+    signature_text: 'Authorised Signatory',
+    invoice_thank_you: DEFAULT_THANK_YOU,
     item_field_config: { batch: true, serial: true, mrp: true, quality: true },
   };
 
   const shop =
-    input.shop !== undefined ? String(input.shop ?? '').trim() : cur.shop_name || 'Bismillah Mobiles';
+    input.shop !== undefined ? String(input.shop ?? '').trim() : cur.shop_name || DEFAULT_SHOP_NAME;
   if (!shop) throw new HttpError(400, 'Enter the company name.');
   if (shop.length > 120) throw new HttpError(400, 'Company name is too long.');
+
+  const shopLogo = input.shopLogo !== undefined ? String(input.shopLogo ?? '') : cur.shop_logo || '';
+  if (!isValidPhoto(shopLogo)) {
+    throw new HttpError(400, 'Shop logo must be a valid JPEG, PNG, WEBP, or GIF under 700 KB.');
+  }
 
   const email = input.email !== undefined ? String(input.email ?? '').trim() : cur.email || '';
   if (email.length > 160) throw new HttpError(400, 'Email is too long.');
@@ -361,18 +461,43 @@ export async function updateSettings(db, input = {}) {
       : cur.website_url || '';
 
   const gstin =
-    input.gstin !== undefined ? String(input.gstin ?? '').trim() : cur.gstin || '';
+    input.gstin !== undefined
+      ? String(input.gstin ?? '').trim().toUpperCase()
+      : String(cur.gstin || '').trim().toUpperCase();
+  if (gstin.length > 20) throw new HttpError(400, 'GSTIN must be 20 characters or fewer.');
+
+  const gstRegistered =
+    input.gstRegistered !== undefined
+      ? Boolean(input.gstRegistered)
+      : Boolean(cur.gst_registered);
+  if (gstRegistered && !gstin) {
+    throw new HttpError(400, 'Enter a valid GSTIN before enabling GST Registered status.');
+  }
+
+  const invoicePrefix =
+    input.invoicePrefix !== undefined
+      ? normalizeInvoicePrefix(input.invoicePrefix)
+      : normalizeInvoicePrefix(cur.invoice_prefix);
 
   const invoiceTerms =
     input.invoiceTerms !== undefined
       ? String(input.invoiceTerms ?? '').trim()
       : cur.invoice_terms || '';
 
+  const warrantyInfo =
+    input.warrantyInfo !== undefined
+      ? String(input.warrantyInfo ?? '').trim()
+      : cur.warranty_info || '';
+
+  const signatureText =
+    input.signatureText !== undefined
+      ? String(input.signatureText ?? '').trim() || 'Authorised Signatory'
+      : cur.signature_text || 'Authorised Signatory';
+
   const invoiceThankYou =
     input.invoiceThankYou !== undefined
-      ? String(input.invoiceThankYou ?? '').trim() ||
-        'Thank you for shopping with Bismillah Mobiles!'
-      : cur.invoice_thank_you || 'Thank you for shopping with Bismillah Mobiles!';
+      ? String(input.invoiceThankYou ?? '').trim() || DEFAULT_THANK_YOU
+      : cur.invoice_thank_you || DEFAULT_THANK_YOU;
 
   const itemFieldConfig =
     input.itemFieldConfig !== undefined && typeof input.itemFieldConfig === 'object'
@@ -386,11 +511,13 @@ export async function updateSettings(db, input = {}) {
 
   await db.query(
     `INSERT INTO store_settings
-       (id, shop_name, email, phone, reports_tutorial_dismissed, default_state, item_field_config,
-        shop_address, website_url, gstin, invoice_terms, invoice_thank_you, updated_at)
-     VALUES (1, $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, NOW())
+       (id, shop_name, shop_logo, email, phone, reports_tutorial_dismissed, default_state, item_field_config,
+        shop_address, website_url, gst_registered, gstin, invoice_prefix, invoice_terms,
+        warranty_info, signature_text, invoice_thank_you, updated_at)
+     VALUES (1, $1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW())
      ON CONFLICT (id) DO UPDATE SET
        shop_name = EXCLUDED.shop_name,
+       shop_logo = EXCLUDED.shop_logo,
        email = EXCLUDED.email,
        phone = EXCLUDED.phone,
        reports_tutorial_dismissed = EXCLUDED.reports_tutorial_dismissed,
@@ -398,12 +525,17 @@ export async function updateSettings(db, input = {}) {
        item_field_config = EXCLUDED.item_field_config,
        shop_address = EXCLUDED.shop_address,
        website_url = EXCLUDED.website_url,
+       gst_registered = EXCLUDED.gst_registered,
        gstin = EXCLUDED.gstin,
+       invoice_prefix = EXCLUDED.invoice_prefix,
        invoice_terms = EXCLUDED.invoice_terms,
+       warranty_info = EXCLUDED.warranty_info,
+       signature_text = EXCLUDED.signature_text,
        invoice_thank_you = EXCLUDED.invoice_thank_you,
        updated_at = NOW()`,
     [
       shop,
+      shopLogo,
       email,
       phone,
       dismissed,
@@ -411,8 +543,12 @@ export async function updateSettings(db, input = {}) {
       JSON.stringify(itemFieldConfig),
       shopAddress,
       websiteUrl,
+      gstRegistered,
       gstin,
+      invoicePrefix,
       invoiceTerms,
+      warrantyInfo,
+      signatureText,
       invoiceThankYou,
     ]
   );
@@ -434,6 +570,7 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
   const batch = String(input.batch ?? '').trim();
   const serial = String(input.serial ?? '').trim();
   const basis = input.basis === 'With tax' ? 'With tax' : 'Without tax';
+  const taxRate = Number(input.taxRate ?? 0);
   const photo = String(input.photo ?? '');
   const mrp = Number(input.mrp ?? 0);
   const quality = String(input.quality ?? '').trim();
@@ -448,6 +585,9 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
   if (!Number.isFinite(sale) || sale < 0) throw new HttpError(400, 'Enter a valid sale price.');
   if (!Number.isFinite(cost) || cost < 0) throw new HttpError(400, 'Enter a valid purchase price.');
   if (!Number.isFinite(mrp) || mrp < 0) throw new HttpError(400, 'Enter a valid MRP.');
+  if (!Number.isFinite(taxRate) || taxRate < 0 || taxRate > 100) {
+    throw new HttpError(400, 'Tax rate must be between 0 and 100.');
+  }
   if (!isValidPhoto(photo)) {
     throw new HttpError(400, 'Photo must be a valid JPEG, PNG, WEBP, or GIF under 700 KB.');
   }
@@ -472,7 +612,7 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
          SET name = $2, code = $3, category = $4, description = $5,
              sale = $6, cost = $7, kind = $8, unit = $9, hsn = $10,
              batch = $11, serial = $12, basis = $13, photo = $14,
-             mrp = $15, quality = $16, custom_fields = $17::jsonb, updated_at = NOW()
+             mrp = $15, quality = $16, custom_fields = $17::jsonb, tax_rate = $18, updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
         [
@@ -493,6 +633,7 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
           round2(mrp),
           quality,
           JSON.stringify(customFields),
+          round2(taxRate),
         ]
       );
       return mapProduct(res.rows[0]);
@@ -506,8 +647,8 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
     const id = input.id && ID_PATTERN.test(input.id) ? input.id : crypto.randomUUID();
     const res = await tx.query(
       `INSERT INTO products
-       (id, name, code, category, description, sale, cost, qty, kind, unit, hsn, batch, serial, basis, photo, mrp, quality, custom_fields)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb)
+       (id, name, code, category, description, sale, cost, qty, kind, unit, hsn, batch, serial, basis, photo, mrp, quality, custom_fields, tax_rate)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19)
        RETURNING *`,
       [
         id,
@@ -528,6 +669,7 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
         round2(mrp),
         quality,
         JSON.stringify(customFields),
+        round2(taxRate),
       ]
     );
 
@@ -597,9 +739,12 @@ export async function createOrUpdateParty(db, input, existingId = null) {
   const group = String(input.group ?? 'General').trim() || 'General';
   const email = String(input.email ?? '').trim();
   const address = String(input.address ?? '').trim();
+  const gstin = String(input.gstin ?? '').trim().toUpperCase();
+  const state = String(input.state ?? '').trim();
 
   if (!name) throw new HttpError(400, 'Enter a party name.');
   if (!Number.isFinite(open)) throw new HttpError(400, 'Enter a valid opening balance.');
+  if (gstin.length > 20) throw new HttpError(400, 'GSTIN must be 20 characters or fewer.');
 
   return db.withTransaction(async (tx) => {
     if (existingId) {
@@ -611,10 +756,10 @@ export async function createOrUpdateParty(db, input, existingId = null) {
       const res = await tx.query(
         `UPDATE parties
          SET name = $2, phone = $3, open_balance = $4, balance = balance + $5,
-             party_group = $6, email = $7, address = $8, updated_at = NOW()
+             party_group = $6, email = $7, address = $8, gstin = $9, state = $10, updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
-        [existingId, name, phone, open, deltaOpen, group, email, address]
+        [existingId, name, phone, open, deltaOpen, group, email, address, gstin, state]
       );
       return mapParty(res.rows[0], true);
     }
@@ -622,10 +767,10 @@ export async function createOrUpdateParty(db, input, existingId = null) {
     const id = input.id && ID_PATTERN.test(input.id) ? input.id : crypto.randomUUID();
     const date = String(input.date || todayIso());
     const res = await tx.query(
-      `INSERT INTO parties (id, name, phone, open_balance, balance, date, party_group, email, address)
-       VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8)
+      `INSERT INTO parties (id, name, phone, open_balance, balance, date, party_group, email, address, gstin, state)
+       VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10)
        RETURNING *`,
-      [id, name, phone, open, date, group, email, address]
+      [id, name, phone, open, date, group, email, address, gstin, state]
     );
     return mapParty(res.rows[0], true);
   });
@@ -656,7 +801,9 @@ function normalizeLineItems(input, isTrade) {
         throw new HttpError(400, 'Each item rate must be 0 or greater.');
       }
       const taxMode = raw.taxMode === 'With Tax' ? 'With Tax' : 'Without Tax';
-      const taxRate = Number(raw.taxRate ?? 0);
+      const hasExplicitTaxRate =
+        raw.taxRate !== undefined && raw.taxRate !== null && raw.taxRate !== '';
+      const taxRate = hasExplicitTaxRate ? Number(raw.taxRate) : 0;
       const discount = Number(raw.discount ?? 0);
       if (!Number.isFinite(taxRate) || taxRate < 0 || taxRate > 100) {
         throw new HttpError(400, 'Tax rate must be between 0 and 100.');
@@ -664,13 +811,6 @@ function normalizeLineItems(input, isTrade) {
       if (!Number.isFinite(discount) || discount < 0) {
         throw new HttpError(400, 'Item discount cannot be negative.');
       }
-      const base = round2(qty * rate);
-      const afterDisc = Math.max(0, round2(base - discount));
-      const taxAmount =
-        taxMode === 'With Tax'
-          ? round2(afterDisc - afterDisc / (1 + taxRate / 100))
-          : round2((afterDisc * taxRate) / 100);
-      const lineTotal = taxMode === 'With Tax' ? afterDisc : round2(afterDisc + taxAmount);
 
       const serialNumbers = Array.isArray(raw.serialNumbers)
         ? raw.serialNumbers.map((s) => String(s).trim()).filter(Boolean)
@@ -684,14 +824,14 @@ function normalizeLineItems(input, isTrade) {
       return {
         productId: String(raw.productId || raw.id || '').trim(),
         name: String(raw.name || '').trim(),
+        hsn: String(raw.hsn || '').trim(),
         qty,
         unit: String(raw.unit || 'Piece').trim() || 'Piece',
         rate: round2(rate),
         taxMode,
+        hasExplicitTaxRate,
         taxRate: round2(taxRate),
-        taxAmount,
         discount: round2(discount),
-        total: lineTotal,
         description: String(raw.description || '').trim(),
         serialNumbers,
         batch: String(raw.batch || '').trim(),
@@ -712,19 +852,18 @@ function normalizeLineItems(input, isTrade) {
     if (!Number.isFinite(rate) || rate < 0) {
       throw new HttpError(400, 'Unit price must be 0 or greater.');
     }
-    const lineTotal = round2(qty * rate);
     return [
       {
         productId: String(input.item),
         name: '',
+        hsn: '',
         qty,
         unit: 'Piece',
         rate: round2(rate),
         taxMode: 'Without Tax',
+        hasExplicitTaxRate: false,
         taxRate: 0,
-        taxAmount: 0,
         discount: 0,
-        total: lineTotal,
         description: '',
         serialNumbers: [],
         batch: '',
@@ -876,33 +1015,192 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
 
   const items = normalizeLineItems(input, isTrade);
 
+  const settingsRes = await tx.query(
+    `SELECT gst_registered, gstin, default_state, invoice_prefix
+     FROM store_settings WHERE id = 1`
+  );
+  const storeCfg = settingsRes.rows[0] || {};
+  const isSellerGstRegistered = Boolean(
+    storeCfg.gst_registered && String(storeCfg.gstin || '').trim()
+  );
+  const isSaleFamily = ['Sale', 'Sale Order', 'Credit Note'].includes(type);
+  const allowGst = isTrade && (isSaleFamily ? isSellerGstRegistered : true);
+
+  let partyRow = null;
+  if (partyId) {
+    const partyRes = await tx.query(
+      'SELECT id, phone, address, gstin, state FROM parties WHERE id = $1 FOR UPDATE',
+      [partyId]
+    );
+    if (!partyRes.rows.length) {
+      throw new HttpError(404, 'Selected party was not found.');
+    }
+    partyRow = partyRes.rows[0];
+  }
+
+  const stockDir = getStockDirection(type);
+  const productMap = new Map();
+  if (isTrade) {
+    const qtyByProd = new Map();
+    for (const it of items) {
+      if (it.productId) {
+        qtyByProd.set(it.productId, (qtyByProd.get(it.productId) || 0) + it.qty);
+      }
+    }
+    for (const [prodId, neededQty] of qtyByProd.entries()) {
+      const prodRes = await tx.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [prodId]);
+      if (!prodRes.rows.length) {
+        throw new HttpError(404, 'Selected item was not found.');
+      }
+      const prod = prodRes.rows[0];
+      const delta = stockDir * neededQty;
+      if (stockDir < 0 && !input.allowNegative && Number(prod.qty) + delta < 0) {
+        throw new HttpError(400, `Quantity exceeds available stock for ${prod.name}.`);
+      }
+      productMap.set(prodId, prod);
+    }
+
+    if (stockDir !== 0) {
+      for (const [prodId, neededQty] of qtyByProd.entries()) {
+        await tx.query('UPDATE products SET qty = qty + $1, updated_at = NOW() WHERE id = $2', [
+          stockDir * neededQty,
+          prodId,
+        ]);
+      }
+    }
+  }
+
+  const stateOfSupply = String(
+    input.stateOfSupply || partyRow?.state || storeCfg.default_state || ''
+  ).trim();
+  const sellerStateNorm = normalizeStateName(storeCfg.default_state);
+  const placeStateNorm = normalizeStateName(stateOfSupply || storeCfg.default_state);
+  const isInterState = Boolean(sellerStateNorm && placeStateNorm && sellerStateNorm !== placeStateNorm);
+
   let subtotal = 0;
+  let taxableTotal = 0;
+  let cgstTotal = 0;
+  let sgstTotal = 0;
+  let igstTotal = 0;
   let taxTotal = 0;
   let itemDiscountTotal = 0;
   let totalQty = 0;
+  let itemsNetTotal = 0;
+  let discountTotal = 0;
+  let roundOff = 0;
   let amount = 0;
+  let enrichedItems = [];
+  let gstSummary = [];
 
   if (isTrade) {
-    for (const it of items) {
-      subtotal = round2(subtotal + it.qty * it.rate);
-      taxTotal = round2(taxTotal + it.taxAmount);
+    enrichedItems = items.map((it) => {
+      const prod = it.productId ? productMap.get(it.productId) : null;
+      const itemName = it.name || prod?.name || 'Item';
+      const hsn = it.hsn || prod?.hsn || '';
+      const unitCost =
+        type === 'Sale' && prod && Number(prod.cost) > 0 ? round2(prod.cost) : null;
+      const effectiveRate = allowGst
+        ? round2(it.hasExplicitTaxRate ? it.taxRate : Number(prod?.tax_rate ?? it.taxRate ?? 0))
+        : 0;
+
+      const lineGross = round2(it.qty * it.rate);
+      const afterDisc = Math.max(0, round2(lineGross - it.discount));
+
+      let taxableAmount = afterDisc;
+      let taxAmount = 0;
+      let lineTotal = afterDisc;
+      if (effectiveRate > 0) {
+        if (it.taxMode === 'With Tax') {
+          taxableAmount = round2(afterDisc / (1 + effectiveRate / 100));
+          taxAmount = round2(afterDisc - taxableAmount);
+          lineTotal = afterDisc;
+        } else {
+          taxableAmount = afterDisc;
+          taxAmount = round2((taxableAmount * effectiveRate) / 100);
+          lineTotal = round2(taxableAmount + taxAmount);
+        }
+      }
+
+      let cgstRate = 0;
+      let cgstAmount = 0;
+      let sgstRate = 0;
+      let sgstAmount = 0;
+      let igstRate = 0;
+      let igstAmount = 0;
+      if (taxAmount > 0 || effectiveRate > 0) {
+        if (isInterState) {
+          igstRate = effectiveRate;
+          igstAmount = taxAmount;
+        } else {
+          cgstRate = round2(effectiveRate / 2);
+          sgstRate = round2(effectiveRate / 2);
+          cgstAmount = round2(taxAmount / 2);
+          sgstAmount = round2(taxAmount - cgstAmount);
+        }
+      }
+
+      subtotal = round2(subtotal + lineGross);
+      taxableTotal = round2(taxableTotal + taxableAmount);
+      cgstTotal = round2(cgstTotal + cgstAmount);
+      sgstTotal = round2(sgstTotal + sgstAmount);
+      igstTotal = round2(igstTotal + igstAmount);
+      taxTotal = round2(taxTotal + taxAmount);
       itemDiscountTotal = round2(itemDiscountTotal + it.discount);
       totalQty += it.qty;
-      amount = round2(amount + it.total);
-    }
+      itemsNetTotal = round2(itemsNetTotal + lineTotal);
+
+      return {
+        productId: it.productId,
+        name: itemName,
+        hsn,
+        qty: it.qty,
+        unit: it.unit,
+        rate: it.rate,
+        unitCost,
+        taxMode: it.taxMode,
+        taxRate: effectiveRate,
+        taxableAmount,
+        cgstRate,
+        cgstAmount,
+        sgstRate,
+        sgstAmount,
+        igstRate,
+        igstAmount,
+        taxAmount,
+        discount: it.discount,
+        total: lineTotal,
+        description: it.description,
+        serialNumbers: it.serialNumbers,
+        batch: it.batch,
+        mrp: it.mrp,
+        quality: it.quality,
+        barcode: it.barcode,
+      };
+    });
+
     const extraDiscount = round2(Number(input.discountTotal ?? 0));
     if (!Number.isFinite(extraDiscount) || extraDiscount < 0) {
       throw new HttpError(400, 'Discount cannot be negative.');
     }
-    var discountTotal = round2(itemDiscountTotal + extraDiscount);
-    amount = Math.max(0, round2(amount - extraDiscount));
+    discountTotal = round2(itemDiscountTotal + extraDiscount);
+    const rawAmount = Math.max(0, round2(itemsNetTotal - extraDiscount));
+    if (input.roundOff !== undefined && input.roundOff !== null && input.roundOff !== '') {
+      roundOff = round2(Number(input.roundOff));
+      if (!Number.isFinite(roundOff) || Math.abs(roundOff) > 10) {
+        throw new HttpError(400, 'Round-off must be between -10 and 10.');
+      }
+    } else if (input.autoRoundOff === true) {
+      roundOff = round2(Math.round(rawAmount) - rawAmount);
+    }
+    amount = Math.max(0, round2(rawAmount + roundOff));
+    gstSummary = allowGst ? buildGstSummary(enrichedItems) : [];
   } else {
     amount = round2(input.amount);
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new HttpError(400, 'Amount must be greater than 0.');
     }
     subtotal = amount;
-    var discountTotal = 0;
+    taxableTotal = amount;
   }
 
   const { payments, paidAmt } = normalizePayments(input, amount, isTrade);
@@ -944,56 +1242,19 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
   else if (type === 'Take Payment') due = round2(-amount);
   else if (type === 'Pay Party') due = amount;
 
-  const stockDir = getStockDirection(type);
-  const productMap = new Map();
+  const customerPhone =
+    String(input.customerPhone ?? input.phone ?? '').trim() || partyRow?.phone || '';
+  const customerAddress =
+    String(input.customerAddress ?? '').trim() || partyRow?.address || '';
+  const customerGstin =
+    String(input.customerGstin ?? '').trim().toUpperCase() ||
+    String(partyRow?.gstin || '').trim().toUpperCase();
 
-  if (isTrade) {
-    const qtyByProd = new Map();
-    for (const it of items) {
-      if (it.productId) {
-        qtyByProd.set(it.productId, (qtyByProd.get(it.productId) || 0) + it.qty);
-      }
-    }
-    for (const [prodId, neededQty] of qtyByProd.entries()) {
-      const prodRes = await tx.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [prodId]);
-      if (!prodRes.rows.length) {
-        throw new HttpError(404, 'Selected item was not found.');
-      }
-      const prod = prodRes.rows[0];
-      const delta = stockDir * neededQty;
-      if (stockDir < 0 && !input.allowNegative && Number(prod.qty) + delta < 0) {
-        throw new HttpError(400, `Quantity exceeds available stock for ${prod.name}.`);
-      }
-      productMap.set(prodId, prod);
-    }
-
-    if (stockDir !== 0) {
-      for (const [prodId, neededQty] of qtyByProd.entries()) {
-        await tx.query('UPDATE products SET qty = qty + $1, updated_at = NOW() WHERE id = $2', [
-          stockDir * neededQty,
-          prodId,
-        ]);
-      }
-    }
-  }
-
-  let customerPhone = String(input.customerPhone ?? input.phone ?? '').trim();
-  if (partyId) {
-    const partyRes = await tx.query('SELECT id, phone FROM parties WHERE id = $1 FOR UPDATE', [
+  if (partyId && due !== 0) {
+    await tx.query('UPDATE parties SET balance = balance + $1, updated_at = NOW() WHERE id = $2', [
+      due,
       partyId,
     ]);
-    if (!partyRes.rows.length) {
-      throw new HttpError(404, 'Selected party was not found.');
-    }
-    if (!customerPhone) {
-      customerPhone = partyRes.rows[0].phone || '';
-    }
-    if (due !== 0) {
-      await tx.query('UPDATE parties SET balance = balance + $1, updated_at = NOW() WHERE id = $2', [
-        due,
-        partyId,
-      ]);
-    }
   }
 
   if (cashDelta !== 0) {
@@ -1015,11 +1276,11 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
 
   let invoiceNo = String(input.invoiceNo ?? existingInvoiceNo ?? '').trim();
   if (!invoiceNo && isTrade) {
-    const isSaleFamily = ['Sale', 'Sale Order', 'Credit Note'].includes(type);
     const col = isSaleFamily ? 'next_invoice_seq' : 'next_bill_seq';
+    const configuredPrefix = normalizeInvoicePrefix(storeCfg.invoice_prefix);
     const prefix =
       type === 'Sale'
-        ? 'INV'
+        ? configuredPrefix
         : type === 'Sale Order'
         ? 'SO'
         : type === 'Credit Note'
@@ -1033,20 +1294,12 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
       `UPDATE store_settings SET ${col} = ${col} + 1, updated_at = NOW() WHERE id = 1 RETURNING ${col}`
     );
     const usedNum = Math.max(1, Number(seqRes.rows[0]?.[col] || 2) - 1);
-    invoiceNo = `${prefix}-${String(usedNum).padStart(4, '0')}`;
+    const sep = prefix.endsWith('/') || prefix.endsWith('-') ? '' : '-';
+    invoiceNo = `${prefix}${sep}${String(usedNum).padStart(4, '0')}`;
   }
 
-  const enrichedItems = items.map((it) => {
-    const prod = it.productId ? productMap.get(it.productId) : null;
-    const itemName = it.name || prod?.name || 'Item';
-    const unitCost =
-      type === 'Sale' && prod && Number(prod.cost) > 0 ? round2(prod.cost) : null;
-    return {
-      ...it,
-      name: itemName,
-      unitCost,
-    };
-  });
+  const entryTime = String(input.entryTime || '').trim().slice(0, 20) || nowTimeIndia();
+  const gstRegisteredSnapshot = isSaleFamily ? isSellerGstRegistered : taxTotal > 0;
 
   const attachments = normalizeAttachments(input.attachments);
   const firstItem = enrichedItems[0] || null;
@@ -1060,7 +1313,6 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
       : balanceDue > 0
       ? 'Partial'
       : payments[0]?.method || channel;
-  const stateOfSupply = String(input.stateOfSupply ?? '').trim();
   const terms = String(input.terms ?? '').trim();
   const idempotencyKey = input.idempotencyKey ? String(input.idempotencyKey).trim() : null;
 
@@ -1074,7 +1326,10 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
         discount_total = $18, tax_total = $19, subtotal = $20, total_qty = $21,
         state_of_supply = $22, terms = $23, payments_json = $24::jsonb,
         items_json = $25::jsonb, attachments_json = $26::jsonb,
-        cash_delta = $27, bank_delta = $28, customer_phone = $29
+        cash_delta = $27, bank_delta = $28, customer_phone = $29,
+        entry_time = $30, customer_address = $31, customer_gstin = $32,
+        gst_registered_snapshot = $33, taxable_total = $34, cgst_total = $35,
+        sgst_total = $36, igst_total = $37, round_off = $38, gst_summary_json = $39::jsonb
        WHERE id = $1
        RETURNING *`,
       [
@@ -1107,6 +1362,16 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
         cashDelta,
         bankDelta,
         customerPhone,
+        entryTime,
+        customerAddress,
+        customerGstin,
+        gstRegisteredSnapshot,
+        taxableTotal,
+        cgstTotal,
+        sgstTotal,
+        igstTotal,
+        roundOff,
+        JSON.stringify(gstSummary),
       ]
     );
     entryRow = updRes.rows[0];
@@ -1116,8 +1381,10 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
       `INSERT INTO entries
        (id, type, date, party_id, product_id, qty, unit_rate, unit_cost, amount, note, channel, due, cash,
         invoice_no, payment_type, received_amount, balance_due, discount_total, tax_total, subtotal, total_qty,
-        state_of_supply, terms, payments_json, items_json, attachments_json, cash_delta, bank_delta, idempotency_key, customer_phone)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,$25::jsonb,$26::jsonb,$27,$28,$29,$30)
+        state_of_supply, terms, payments_json, items_json, attachments_json, cash_delta, bank_delta, idempotency_key, customer_phone,
+        entry_time, customer_address, customer_gstin, gst_registered_snapshot, taxable_total, cgst_total, sgst_total, igst_total, round_off, gst_summary_json)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,$25::jsonb,$26::jsonb,$27,$28,$29,$30,
+               $31,$32,$33,$34,$35,$36,$37,$38,$39,$40::jsonb)
        RETURNING *`,
       [
         entryId,
@@ -1150,6 +1417,16 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
         bankDelta,
         idempotencyKey,
         customerPhone,
+        entryTime,
+        customerAddress,
+        customerGstin,
+        gstRegisteredSnapshot,
+        taxableTotal,
+        cgstTotal,
+        sgstTotal,
+        igstTotal,
+        roundOff,
+        JSON.stringify(gstSummary),
       ]
     );
     entryRow = insRes.rows[0];
@@ -1159,19 +1436,28 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
   for (const it of enrichedItems) {
     await tx.query(
       `INSERT INTO entry_items
-       (entry_id, product_id, item_name, qty, unit, rate, unit_cost, tax_mode, tax_rate, tax_amount,
-        discount_amount, total, description, serial_numbers, batch, mrp, quality, barcode)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18)`,
+       (entry_id, product_id, item_name, hsn, qty, unit, rate, unit_cost, tax_mode, tax_rate,
+        taxable_amount, cgst_rate, cgst_amount, sgst_rate, sgst_amount, igst_rate, igst_amount,
+        tax_amount, discount_amount, total, description, serial_numbers, batch, mrp, quality, barcode)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22::jsonb,$23,$24,$25,$26)`,
       [
         entryRow.id,
         it.productId || null,
         it.name,
+        it.hsn,
         it.qty,
         it.unit,
         it.rate,
         it.unitCost,
         it.taxMode,
         it.taxRate,
+        it.taxableAmount,
+        it.cgstRate,
+        it.cgstAmount,
+        it.sgstRate,
+        it.sgstAmount,
+        it.igstRate,
+        it.igstAmount,
         it.taxAmount,
         it.discount,
         it.total,
@@ -1257,19 +1543,55 @@ export async function getInvoiceData(db, entryId) {
       ? db.query('SELECT * FROM parties WHERE id = $1', [entry.party])
       : Promise.resolve({ rows: [] }),
     db.query(
-      `SELECT shop_name, email, phone, shop_address, website_url, gstin, invoice_terms, invoice_thank_you
+      `SELECT shop_name, shop_logo, email, phone, shop_address, website_url, gst_registered, gstin,
+              default_state, invoice_prefix, invoice_terms, warranty_info, signature_text, invoice_thank_you
        FROM store_settings WHERE id = 1`
     ),
   ]);
 
-  const items = itemsRes.rows.length
+  const party = partyRes.rows[0] ? mapParty(partyRes.rows[0], true) : null;
+  const s = settingsRes.rows[0] || {};
+  const shopSettings = {
+    shop: s.shop_name || DEFAULT_SHOP_NAME,
+    shopLogo: s.shop_logo || '',
+    email: s.email || '',
+    phone: settingsRes.rows.length ? s.phone || '' : DEFAULT_SHOP_PHONE,
+    shopAddress: s.shop_address || '',
+    websiteUrl: settingsRes.rows.length ? s.website_url || '' : DEFAULT_WEBSITE_URL,
+    gstRegistered: Boolean(s.gst_registered && String(s.gstin || '').trim()),
+    gstin: s.gstin || '',
+    defaultState: s.default_state || '',
+    invoicePrefix: normalizeInvoicePrefix(s.invoice_prefix),
+    invoiceTerms: s.invoice_terms || '',
+    warrantyInfo: s.warranty_info || '',
+    signatureText: s.signature_text || 'Authorised Signatory',
+    invoiceThankYou: s.invoice_thank_you || DEFAULT_THANK_YOU,
+  };
+
+  // Preserve historical tax eligibility & saved details from the transaction itself
+  const sellerStateNorm = normalizeStateName(shopSettings.defaultState);
+  const placeOfSupply = entry.stateOfSupply || party?.state || shopSettings.defaultState || '';
+  const placeStateNorm = normalizeStateName(placeOfSupply);
+  const isInterState = Boolean(
+    sellerStateNorm && placeStateNorm && sellerStateNorm !== placeStateNorm
+  );
+
+  const rawItems = itemsRes.rows.length
     ? itemsRes.rows.map((r) => ({
         name: r.item_name,
+        hsn: r.hsn || '',
         qty: Number(r.qty || 1),
         unit: r.unit || 'Piece',
         rate: Number(r.rate || 0),
         taxMode: r.tax_mode || 'Without Tax',
         taxRate: Number(r.tax_rate || 0),
+        taxableAmount: Number(r.taxable_amount || 0),
+        cgstRate: Number(r.cgst_rate || 0),
+        cgstAmount: Number(r.cgst_amount || 0),
+        sgstRate: Number(r.sgst_rate || 0),
+        sgstAmount: Number(r.sgst_amount || 0),
+        igstRate: Number(r.igst_rate || 0),
+        igstAmount: Number(r.igst_amount || 0),
         taxAmount: Number(r.tax_amount || 0),
         discount: Number(r.discount_amount || 0),
         total: Number(r.total || 0),
@@ -1282,21 +1604,71 @@ export async function getInvoiceData(db, entryId) {
       }))
     : entry.items || [];
 
-  const party = partyRes.rows[0] ? mapParty(partyRes.rows[0], true) : null;
-  const s = settingsRes.rows[0] || {};
-  const shopSettings = {
-    shop: s.shop_name || 'Bismillah Mobiles',
-    email: s.email || '',
-    phone: s.phone || '',
-    shopAddress: s.shop_address || '',
-    websiteUrl: s.website_url || '',
-    gstin: s.gstin || '',
-    invoiceTerms: s.invoice_terms || '',
-    invoiceThankYou: s.invoice_thank_you || 'Thank you for shopping with Bismillah Mobiles!',
-  };
+  const items = rawItems.map((it) => {
+    const qty = Number(it.qty || 1);
+    const rate = Number(it.rate || 0);
+    const discount = Number(it.discount || 0);
+    const taxAmount = Number(it.taxAmount || 0);
+    const taxRate = Number(it.taxRate || 0);
+    const total = Number(it.total || 0);
+    let taxableAmount = Number(it.taxableAmount || 0);
+    if (taxableAmount === 0 && (total > 0 || rate > 0)) {
+      taxableAmount = round2(Math.max(0, total - taxAmount));
+    }
+    let cgstRate = Number(it.cgstRate || 0);
+    let cgstAmount = Number(it.cgstAmount || 0);
+    let sgstRate = Number(it.sgstRate || 0);
+    let sgstAmount = Number(it.sgstAmount || 0);
+    let igstRate = Number(it.igstRate || 0);
+    let igstAmount = Number(it.igstAmount || 0);
+    if (taxAmount > 0 && cgstAmount === 0 && sgstAmount === 0 && igstAmount === 0) {
+      if (isInterState) {
+        igstRate = taxRate;
+        igstAmount = taxAmount;
+      } else {
+        cgstRate = round2(taxRate / 2);
+        sgstRate = round2(taxRate / 2);
+        cgstAmount = round2(taxAmount / 2);
+        sgstAmount = round2(taxAmount - cgstAmount);
+      }
+    }
+    return {
+      ...it,
+      taxableAmount,
+      cgstRate,
+      cgstAmount,
+      sgstRate,
+      sgstAmount,
+      igstRate,
+      igstAmount,
+    };
+  });
 
   if (!entry.customerPhone && party?.phone) {
     entry.customerPhone = party.phone;
+  }
+  if (!entry.customerAddress && party?.address) {
+    entry.customerAddress = party.address;
+  }
+  if (!entry.customerGstin && party?.gstin) {
+    entry.customerGstin = party.gstin;
+  }
+  entry.placeOfSupply = placeOfSupply;
+  entry.isInterState = isInterState;
+
+  if (entry.gstRegistered === null) {
+    entry.gstRegistered = Boolean(entry.taxTotal > 0);
+  }
+  if (!entry.taxableTotal && items.length) {
+    entry.taxableTotal = round2(items.reduce((s, it) => s + it.taxableAmount, 0));
+  }
+  if (!entry.cgstTotal && !entry.sgstTotal && !entry.igstTotal && items.length) {
+    entry.cgstTotal = round2(items.reduce((s, it) => s + it.cgstAmount, 0));
+    entry.sgstTotal = round2(items.reduce((s, it) => s + it.sgstAmount, 0));
+    entry.igstTotal = round2(items.reduce((s, it) => s + it.igstAmount, 0));
+  }
+  if ((!Array.isArray(entry.gstSummary) || !entry.gstSummary.length) && entry.gstRegistered) {
+    entry.gstSummary = buildGstSummary(items);
   }
 
   return { entry, items, party, shopSettings };

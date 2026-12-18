@@ -5,9 +5,10 @@ let billingSaving = false;
 function nextBillNumber(type) {
   const isSaleFamily = ['Sale', 'Sale Order', 'Credit Note'].includes(type);
   const seq = isSaleFamily ? state.nextInvoiceSeq || 1 : state.nextBillSeq || 1;
+  const salePrefix = String(state.invoicePrefix || 'INV').trim() || 'INV';
   const prefix =
     type === 'Sale'
-      ? 'INV'
+      ? salePrefix
       : type === 'Sale Order'
       ? 'SO'
       : type === 'Credit Note'
@@ -17,7 +18,17 @@ function nextBillNumber(type) {
       : type === 'Purchase Order'
       ? 'PO'
       : 'DN';
-  return `${prefix}-${String(seq).padStart(4, '0')}`;
+  const sep = prefix.endsWith('/') || prefix.endsWith('-') ? '' : '-';
+  return `${prefix}${sep}${String(seq).padStart(4, '0')}`;
+}
+
+function isDraftGstAllowed(type) {
+  if (['Purchase', 'Purchase Order', 'Debit Note'].includes(type)) return true;
+  return Boolean(state.gstRegistered && String(state.gstin || '').trim());
+}
+
+function normStateCompare(val) {
+  return String(val || '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
 function newBillDraft(type = 'Sale', existingEntry = null) {
@@ -35,6 +46,7 @@ function newBillDraft(type = 'Sale', existingEntry = null) {
                 state.products.find((pr) => pr.id === existingEntry.productId)?.name ||
                 existingEntry.note ||
                 'Item',
+              hsn: state.products.find((pr) => pr.id === existingEntry.productId)?.hsn || '',
               qty: Number(existingEntry.qty || 1),
               unit: 'Piece',
               rate: Number(existingEntry.unitRate || existingEntry.amount || 0),
@@ -75,15 +87,18 @@ function newBillDraft(type = 'Sale', existingEntry = null) {
       date: existingEntry.date || today(),
       party: existingEntry.party || '',
       phone: existingEntry.customerPhone || p?.phone || '',
+      customerAddress: existingEntry.customerAddress || p?.address || '',
+      customerGstin: existingEntry.customerGstin || p?.gstin || '',
       items,
       discountTotal: Number(existingEntry.discountTotal || 0),
+      autoRoundOff: Number(existingEntry.roundOff || 0) !== 0,
       receivedAmount: Number(existingEntry.receivedAmount ?? 0),
       paymentMethod:
         payments[0]?.method ||
         (existingEntry.channel && existingEntry.channel !== 'Credit' ? existingEntry.channel : 'Cash'),
       payments,
       useMultiplePayments: payments.length > 1,
-      stateOfSupply: existingEntry.stateOfSupply || state.defaultState || '',
+      stateOfSupply: existingEntry.stateOfSupply || p?.state || state.defaultState || '',
       note: '',
       terms: existingEntry.terms || state.invoiceTerms || '',
       attachments: Array.isArray(existingEntry.attachments) ? [...existingEntry.attachments] : [],
@@ -91,6 +106,7 @@ function newBillDraft(type = 'Sale', existingEntry = null) {
     };
   }
 
+  const initParty = screen === 'party' && partyId ? state.parties.find((x) => x.id === partyId) : null;
   return {
     editId: null,
     type,
@@ -98,19 +114,19 @@ function newBillDraft(type = 'Sale', existingEntry = null) {
     mode: isSaleFamily ? 'Cash' : 'Cash',
     invoiceNo: nextBillNumber(type),
     date: today(),
-    party: screen === 'party' && partyId ? partyId : '',
-    phone:
-      screen === 'party' && partyId
-        ? state.parties.find((x) => x.id === partyId)?.phone || ''
-        : '',
+    party: initParty ? initParty.id : '',
+    phone: initParty ? initParty.phone || '' : '',
+    customerAddress: initParty ? initParty.address || '' : '',
+    customerGstin: initParty ? initParty.gstin || '' : '',
     items: [],
     discountTotal: 0,
+    autoRoundOff: false,
     receivedAmount: 0,
     receivedTouched: false,
     paymentMethod: 'Cash',
     payments: [],
     useMultiplePayments: false,
-    stateOfSupply: state.defaultState || '',
+    stateOfSupply: initParty?.state || state.defaultState || '',
     note: '',
     terms: state.invoiceTerms || '',
     attachments: [],
@@ -118,31 +134,46 @@ function newBillDraft(type = 'Sale', existingEntry = null) {
   };
 }
 
-function calcLineMetrics(line) {
+function calcLineMetrics(line, allowGst = true) {
   const qty = Math.max(1, Number(line.qty || 1));
   const rate = Math.max(0, Number(line.rate || 0));
   const discount = Math.max(0, Number(line.discount || 0));
-  const taxRate = Math.max(0, Number(line.taxRate || 0));
+  const taxRate = allowGst ? Math.max(0, Number(line.taxRate || 0)) : 0;
   const base = Math.round(qty * rate * 100) / 100;
   const afterDisc = Math.max(0, Math.round((base - discount) * 100) / 100);
-  const taxAmount =
-    line.taxMode === 'With Tax'
-      ? Math.round((afterDisc - afterDisc / (1 + taxRate / 100)) * 100) / 100
-      : Math.round(((afterDisc * taxRate) / 100) * 100) / 100;
-  const total =
-    line.taxMode === 'With Tax' ? afterDisc : Math.round((afterDisc + taxAmount) * 100) / 100;
-  return { base, taxAmount, total };
+  let taxableAmount = afterDisc;
+  let taxAmount = 0;
+  let total = afterDisc;
+  if (taxRate > 0) {
+    if (line.taxMode === 'With Tax') {
+      taxableAmount = Math.round((afterDisc / (1 + taxRate / 100)) * 100) / 100;
+      taxAmount = Math.round((afterDisc - taxableAmount) * 100) / 100;
+      total = afterDisc;
+    } else {
+      taxableAmount = afterDisc;
+      taxAmount = Math.round(((taxableAmount * taxRate) / 100) * 100) / 100;
+      total = Math.round((taxableAmount + taxAmount) * 100) / 100;
+    }
+  }
+  return { base, taxableAmount, taxAmount, total };
 }
 
 function calcDraftTotals(bill) {
+  const allowGst = isDraftGstAllowed(bill.type);
+  const sellerSt = normStateCompare(state.defaultState);
+  const placeSt = normStateCompare(bill.stateOfSupply || state.defaultState);
+  const isInterState = Boolean(sellerSt && placeSt && sellerSt !== placeSt);
+
   let subtotal = 0;
+  let taxableTotal = 0;
   let itemTax = 0;
   let itemDiscount = 0;
   let totalQty = 0;
   let itemsSum = 0;
   for (const it of bill.items) {
-    const m = calcLineMetrics(it);
+    const m = calcLineMetrics(it, allowGst);
     subtotal = Math.round((subtotal + m.base) * 100) / 100;
+    taxableTotal = Math.round((taxableTotal + m.taxableAmount) * 100) / 100;
     itemTax = Math.round((itemTax + m.taxAmount) * 100) / 100;
     itemDiscount = Math.round((itemDiscount + Number(it.discount || 0)) * 100) / 100;
     totalQty += Number(it.qty || 0);
@@ -150,7 +181,13 @@ function calcDraftTotals(bill) {
   }
   const extraDisc = Math.max(0, Number(bill.discountTotal || 0));
   const totalDiscount = Math.round((itemDiscount + extraDisc) * 100) / 100;
-  const grandTotal = Math.max(0, Math.round((itemsSum - extraDisc) * 100) / 100);
+  const rawTotal = Math.max(0, Math.round((itemsSum - extraDisc) * 100) / 100);
+  const roundOff = bill.autoRoundOff ? Math.round((Math.round(rawTotal) - rawTotal) * 100) / 100 : 0;
+  const grandTotal = Math.max(0, Math.round((rawTotal + roundOff) * 100) / 100);
+
+  const cgstTotal = !allowGst || isInterState ? 0 : Math.round((itemTax / 2) * 100) / 100;
+  const sgstTotal = !allowGst || isInterState ? 0 : Math.round((itemTax - cgstTotal) * 100) / 100;
+  const igstTotal = !allowGst || !isInterState ? 0 : itemTax;
 
   let paid = 0;
   if (bill.useMultiplePayments) {
@@ -161,7 +198,22 @@ function calcDraftTotals(bill) {
     paid = bill.mode === 'Credit' ? 0 : grandTotal;
   }
   const balanceDue = Math.max(0, Math.round((grandTotal - paid) * 100) / 100);
-  return { subtotal, itemTax, totalDiscount, totalQty, grandTotal, paid, balanceDue };
+  return {
+    allowGst,
+    isInterState,
+    subtotal,
+    taxableTotal,
+    cgstTotal,
+    sgstTotal,
+    igstTotal,
+    itemTax,
+    totalDiscount,
+    totalQty,
+    roundOff,
+    grandTotal,
+    paid,
+    balanceDue,
+  };
 }
 
 function startSaleOrPurchasePage(type = 'Sale', existingEntry = null) {
@@ -176,6 +228,7 @@ function startAddLineItem(editIndex = -1, preselectedProduct = null) {
     draftLine = {
       editIndex,
       searchText: draftBill.items[editIndex].name,
+      hsn: '',
       ...draftBill.items[editIndex],
       serialNumbers: [...(draftBill.items[editIndex].serialNumbers || [])],
     };
@@ -186,11 +239,12 @@ function startAddLineItem(editIndex = -1, preselectedProduct = null) {
       searchText: p.name,
       productId: p.id,
       name: p.name,
+      hsn: p.hsn || '',
       qty: 1,
       unit: p.unit || 'Piece',
       rate: isPurchase ? Number(p.cost || 0) : Number(p.sale || 0),
       taxMode: p.basis === 'With tax' ? 'With Tax' : 'Without Tax',
-      taxRate: 0,
+      taxRate: Number(p.taxRate ?? 0),
       discount: 0,
       description: p.desc || '',
       serialNumbers: p.serial ? [p.serial] : [],
@@ -205,6 +259,7 @@ function startAddLineItem(editIndex = -1, preselectedProduct = null) {
       searchText: '',
       productId: '',
       name: '',
+      hsn: '',
       qty: 1,
       unit: 'Piece',
       rate: 0,
@@ -292,10 +347,11 @@ function renderSalePurchasePage(isPurchase) {
       '</button>'
   );
 
+  const allowGst = isDraftGstAllowed(bill.type);
   const itemsHtml =
     bill.items
       .map((it, idx) => {
-        const m = calcLineMetrics(it);
+        const m = calcLineMetrics(it, allowGst);
         const serials = (it.serialNumbers || []).length
           ? '<div class="serial-chips">' +
             it.serialNumbers.map((s) => '<span class="serial-chip">IMEI/SN: ' + esc(s) + '</span>').join('') +
@@ -316,8 +372,9 @@ function renderSalePurchasePage(isPurchase) {
           ' × ' +
           money(it.rate) +
           '</span>' +
+          (it.hsn ? '<span>HSN: ' + esc(it.hsn) + '</span>' : '') +
           (it.discount ? '<span>Disc: ' + money(it.discount) + '</span>' : '') +
-          (m.taxAmount ? '<span>Tax: ' + money(m.taxAmount) + '</span>' : '') +
+          (allowGst && m.taxAmount ? '<span>GST ' + Number(it.taxRate || 0) + '%: ' + money(m.taxAmount) + '</span>' : '') +
           '<span>Subtotal: ' +
           money(m.base) +
           '</span>' +
@@ -496,15 +553,33 @@ function renderSalePurchasePage(isPurchase) {
     '<div class="line" style="margin-top:6px"><span>Item + Extra Discount</span><b>' +
     money(totals.totalDiscount) +
     '</b></div>' +
-    '<div class="line" style="margin-top:6px"><span>Total Tax</span><b>' +
-    money(totals.itemTax) +
-    '</b></div>' +
+    (totals.allowGst
+      ? '<div class="line" style="margin-top:6px"><span>Taxable Amount</span><b>' +
+        money(totals.taxableTotal) +
+        '</b></div>' +
+        (totals.isInterState
+          ? '<div class="line" style="margin-top:6px"><span>IGST</span><b>' +
+            money(totals.igstTotal) +
+            '</b></div>'
+          : '<div class="line" style="margin-top:6px"><span>CGST + SGST</span><b>' +
+            money(totals.cgstTotal) +
+            ' + ' +
+            money(totals.sgstTotal) +
+            '</b></div>')
+      : !isPurchase
+      ? '<div class="muted" style="font-size:12px;margin-top:6px">Non-GST Retail Invoice (enable GST Registered + GSTIN in Invoice Settings to charge GST).</div>'
+      : '') +
     '<div class="line" style="margin-top:6px"><span>Total Quantity</span><b>' +
     totals.totalQty +
     '</b></div>' +
     '<label>Additional Bill Discount (₹)<input id="billExtraDisc" type="number" min="0" step="0.01" value="' +
     esc(bill.discountTotal) +
     '"></label>' +
+    '<label class="sheet-opt" style="padding:6px 0"><span>Auto Round-Off Total' +
+    (totals.roundOff ? ' (' + (totals.roundOff > 0 ? '+' : '') + money(totals.roundOff) + ')' : '') +
+    '</span><input type="checkbox" id="billAutoRoundOff"' +
+    (bill.autoRoundOff ? ' checked' : '') +
+    '></label>' +
     '<div class="line" style="font-size:17px;margin:8px 0"><b>Total Amount</b><b>' +
     money(totals.grandTotal) +
     '</b></div>' +
@@ -588,6 +663,9 @@ function bindSalePurchaseEvents(isPurchase) {
     bill.party = e.target.value;
     const p = state.parties.find((x) => x.id === bill.party);
     bill.phone = p?.phone || '';
+    bill.customerAddress = p?.address || '';
+    bill.customerGstin = p?.gstin || '';
+    if (p?.state) bill.stateOfSupply = p.state;
     rerender();
   };
   document.getElementById('billPhoneInput').oninput = (e) => {
@@ -597,6 +675,9 @@ function bindSalePurchaseEvents(isPurchase) {
     partyForm(null, (created) => {
       bill.party = created.id;
       bill.phone = created.phone || '';
+      bill.customerAddress = created.address || '';
+      bill.customerGstin = created.gstin || '';
+      if (created.state) bill.stateOfSupply = created.state;
     });
   };
   document.getElementById('billAddItemsBtn').onclick = () => startAddLineItem(-1);
@@ -620,6 +701,13 @@ function bindSalePurchaseEvents(isPurchase) {
     bill.discountTotal = Number(e.target.value || 0);
     rerender();
   };
+  const roChk = document.getElementById('billAutoRoundOff');
+  if (roChk) {
+    roChk.onchange = (e) => {
+      bill.autoRoundOff = Boolean(e.target.checked);
+      rerender();
+    };
+  }
 
   document.getElementById('toggleMultiPay').onclick = () => {
     bill.useMultiplePayments = !bill.useMultiplePayments;
@@ -739,8 +827,11 @@ function bindSalePurchaseEvents(isPurchase) {
       date: bill.date,
       party: bill.party,
       customerPhone: bill.phone.trim(),
+      customerAddress: (bill.customerAddress || '').trim(),
+      customerGstin: (bill.customerGstin || '').trim(),
       items: bill.items,
       discountTotal: Number(bill.discountTotal || 0),
+      autoRoundOff: Boolean(bill.autoRoundOff),
       receivedAmount: totals.paid,
       payments: paymentsPayload,
       paymentMethod: bill.paymentMethod,
@@ -843,8 +934,9 @@ function renderAddLineItemPage() {
   if (!draftLine) startAddLineItem(-1);
   const line = draftLine;
   const isPurchase = ['Purchase', 'Purchase Order', 'Debit Note'].includes(draftBill.type);
+  const allowGst = isDraftGstAllowed(draftBill.type);
   const cfg = state.itemFieldConfig || { batch: true, serial: true, mrp: true, quality: true };
-  const metrics = calcLineMetrics(line);
+  const metrics = calcLineMetrics(line, allowGst);
   const accentBtn = isPurchase ? 'primary' : 'red';
 
   setHeader('back', line.editIndex >= 0 ? 'Edit Item' : 'Add Items to ' + draftBill.type, '');
@@ -918,24 +1010,35 @@ function renderAddLineItemPage() {
       )
       .join('') +
     '</select></label>' +
-    '<label>Tax %<select id="liTaxRate">' +
+    '<label>GST % (0, 5, 12, 18, 28 or custom)<input id="liTaxRate" type="number" min="0" max="100" step="0.01" value="' +
+    esc(line.taxRate) +
+    '"></label>' +
+    '</div>' +
+    '<div style="display:flex;gap:6px;flex-wrap:wrap;margin:-2px 0 8px">' +
     [0, 5, 12, 18, 28]
       .map(
         (r) =>
-          '<option value="' +
+          '<button type="button" data-gst-preset="' +
           r +
-          '"' +
-          (Number(line.taxRate) === r ? ' selected' : '') +
-          '>' +
+          '" style="padding:4px 10px;border-radius:999px;font-size:12px;' +
+          (Number(line.taxRate) === r ? 'background:var(--blue);color:#fff;border-color:var(--blue)' : '') +
+          '">' +
           r +
-          '%</option>'
+          '%</button>'
       )
       .join('') +
-    '</select></label>' +
     '</div>' +
+    (!allowGst
+      ? '<div class="muted" style="font-size:12px;margin-bottom:8px">Non-GST mode active: GST is 0% on Retail Invoices unless GST Registered + GSTIN is enabled in Invoice Settings.</div>'
+      : '') +
+    '<div class="grid-2">' +
+    '<label>HSN / SAC Code<input id="liHsn" value="' +
+    esc(line.hsn || '') +
+    '"></label>' +
     '<label>Description<input id="liDesc" value="' +
     esc(line.description) +
     '"></label>' +
+    '</div>' +
     '</div>' +
     (cfg.serial !== false || cfg.batch !== false || cfg.mrp !== false || cfg.quality !== false
       ? '<div class="section-card">' +
@@ -972,10 +1075,10 @@ function renderAddLineItemPage() {
         '</div></div>'
       : '') +
     '<div class="section-card">' +
-    '<div class="line"><span>Subtotal</span><b>' +
+    '<div class="line"><span>Subtotal</span><b id="liSubDisp">' +
     money(metrics.base) +
     '</b></div>' +
-    '<div class="line" style="margin-top:4px"><span>Tax</span><b>' +
+    '<div class="line" style="margin-top:4px"><span>GST / Tax</span><b id="liTaxDisp">' +
     money(metrics.taxAmount) +
     '</b></div>' +
     '<div class="line" style="margin-top:6px;font-size:16px"><b>Item Total</b><b id="liTotalDisp">' +
@@ -996,9 +1099,14 @@ function renderAddLineItemPage() {
 
 function bindAddLineEvents(isPurchase) {
   const line = draftLine;
+  const allowGst = isDraftGstAllowed(draftBill.type);
   const updateTotals = () => {
-    const m = calcLineMetrics(line);
+    const m = calcLineMetrics(line, allowGst);
+    const baseEl = document.getElementById('liSubDisp');
+    const taxEl = document.getElementById('liTaxDisp');
     const el = document.getElementById('liTotalDisp');
+    if (baseEl) baseEl.textContent = money(m.base);
+    if (taxEl) taxEl.textContent = money(m.taxAmount);
     if (el) el.textContent = money(m.total);
   };
 
@@ -1038,9 +1146,11 @@ function bindAddLineEvents(isPurchase) {
         line.productId = p.id;
         line.name = p.name;
         line.searchText = p.name;
+        line.hsn = p.hsn || '';
         line.unit = p.unit || 'Piece';
         line.rate = isPurchase ? Number(p.cost || 0) : Number(p.sale || 0);
         line.taxMode = p.basis === 'With tax' ? 'With Tax' : 'Without Tax';
+        line.taxRate = Number(p.taxRate ?? 0);
         line.description = p.desc || '';
         line.batch = p.batch || '';
         line.mrp = Number(p.mrp || 0);
@@ -1072,10 +1182,30 @@ function bindAddLineEvents(isPurchase) {
     line.taxMode = e.target.value;
     updateTotals();
   };
-  document.getElementById('liTaxRate').onchange = (e) => {
-    line.taxRate = Number(e.target.value || 0);
+  const taxRateInp = document.getElementById('liTaxRate');
+  const syncTaxPresetStyles = () => {
+    document.querySelectorAll('[data-gst-preset]').forEach((b) => {
+      const active = Number(b.dataset.gstPreset) === Number(line.taxRate || 0);
+      b.style.background = active ? 'var(--blue)' : '';
+      b.style.color = active ? '#fff' : '';
+      b.style.borderColor = active ? 'var(--blue)' : '';
+    });
+  };
+  taxRateInp.oninput = (e) => {
+    line.taxRate = Math.max(0, Math.min(100, Number(e.target.value || 0)));
+    syncTaxPresetStyles();
     updateTotals();
   };
+  document.querySelectorAll('[data-gst-preset]').forEach((b) => {
+    b.onclick = () => {
+      line.taxRate = Number(b.dataset.gstPreset || 0);
+      taxRateInp.value = String(line.taxRate);
+      syncTaxPresetStyles();
+      updateTotals();
+    };
+  });
+  const hsnInp = document.getElementById('liHsn');
+  if (hsnInp) hsnInp.oninput = (e) => (line.hsn = e.target.value);
   document.getElementById('liDesc').oninput = (e) => (line.description = e.target.value);
 
   const addSerBtn = document.getElementById('liAddSerialBtn');
@@ -1112,10 +1242,11 @@ function bindAddLineEvents(isPurchase) {
       alert('Select or enter an item name.');
       return;
     }
-    const m = calcLineMetrics(line);
+    const m = calcLineMetrics(line, allowGst);
     const saved = {
       productId: line.productId || '',
       name: cleanName,
+      hsn: String(line.hsn || '').trim(),
       qty: Math.max(1, Number(line.qty || 1)),
       unit: line.unit || 'Piece',
       rate: Math.max(0, Number(line.rate || 0)),
@@ -1148,44 +1279,82 @@ function bindAddLineEvents(isPurchase) {
   document.getElementById('liSaveNewBtn').onclick = () => commitLine(true);
 }
 
+function getInvoiceHeading(e) {
+  const isSaleFamily = ['Sale', 'Sale Order', 'Credit Note'].includes(e.type);
+  const showGst =
+    isSaleFamily
+      ? Boolean((e.gstRegistered === null ? Number(e.taxTotal || 0) > 0 : e.gstRegistered) && state.gstin)
+      : Number(e.taxTotal || 0) > 0 || Boolean(e.gstRegistered && state.gstin);
+  if (e.type === 'Sale') return { heading: showGst ? 'TAX INVOICE' : 'RETAIL INVOICE', showGst };
+  if (e.type === 'Sale Order') return { heading: 'SALE ORDER', showGst };
+  if (e.type === 'Credit Note') return { heading: showGst ? 'GST CREDIT NOTE' : 'CREDIT NOTE', showGst };
+  if (e.type === 'Purchase') return { heading: 'PURCHASE BILL', showGst };
+  if (e.type === 'Purchase Order') return { heading: 'PURCHASE ORDER', showGst };
+  if (e.type === 'Debit Note') return { heading: showGst ? 'GST DEBIT NOTE' : 'DEBIT NOTE', showGst };
+  return { heading: String(e.type || 'INVOICE').toUpperCase(), showGst };
+}
+
 function printTransaction(e) {
   const party = state.parties.find((p) => p.id === e.party);
   const custPhone = e.customerPhone || party?.phone || '';
+  const custAddress = e.customerAddress || party?.address || '';
+  const custGstin = e.customerGstin || party?.gstin || '';
   const items = Array.isArray(e.items) && e.items.length ? e.items : [];
+  const { heading, showGst } = getInvoiceHeading(e);
+  const logoSrc = state.shopLogo || '/assets/bismillah-logo.jpg';
   const printArea = document.getElementById('printArea');
   if (!printArea) return;
 
   printArea.innerHTML =
-    '<div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #18263b;padding-bottom:10px">' +
+    '<div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #0d84e8;padding-bottom:10px">' +
+    '<div style="display:flex;gap:12px;align-items:flex-start">' +
+    '<img src="' +
+    esc(logoSrc) +
+    '" alt="Shop Logo" style="width:60px;height:60px;object-fit:contain;border-radius:6px">' +
     '<div><h2 style="margin:0">' +
     esc(state.shop) +
     '</h2>' +
     (state.shopAddress ? '<div>' + esc(state.shopAddress) + '</div>' : '') +
-    (state.phone ? '<div>Phone: ' + esc(state.phone) + '</div>' : '') +
-    (state.email ? '<div>Email: ' + esc(state.email) + '</div>' : '') +
+    (state.phone ? '<div>Contact: ' + esc(state.phone) + '</div>' : '') +
     (state.websiteUrl ? '<div>Web: ' + esc(state.websiteUrl) + '</div>' : '') +
-    (state.gstin ? '<div>GSTIN: ' + esc(state.gstin) + '</div>' : '') +
-    '</div>' +
-    '<div style="text-align:right"><b>' +
-    esc(e.type.toUpperCase()) +
+    (state.email ? '<div>Email: ' + esc(state.email) + '</div>' : '') +
+    (showGst && state.gstin ? '<div><b>GSTIN: ' + esc(state.gstin) + '</b></div>' : '') +
+    '</div></div>' +
+    '<div style="text-align:right"><b style="color:#0d84e8;font-size:16px">' +
+    esc(heading) +
     '</b><div>No: ' +
     esc(e.invoiceNo || e.id.slice(0, 8).toUpperCase()) +
     '</div><div>Date: ' +
     esc(shortDate(e.date)) +
-    '</div></div></div>' +
+    (e.entryTime ? ' ' + esc(e.entryTime) : '') +
+    '</div>' +
+    (e.stateOfSupply ? '<div>Place of Supply: ' + esc(e.stateOfSupply) + '</div>' : '') +
+    '</div></div>' +
     '<div style="margin:12px 0"><b>Customer:</b> ' +
-    esc(party?.name || 'Walk-in / Cash') +
+    esc(party?.name || 'Walk-in Customer') +
     (custPhone ? ' · Mobile: ' + esc(custPhone) : '') +
+    (custAddress ? '<div style="font-size:12px">Address: ' + esc(custAddress) + '</div>' : '') +
+    (custGstin ? '<div style="font-size:12px"><b>Customer GSTIN:</b> ' + esc(custGstin) + '</div>' : '') +
     '</div>' +
     (items.length
-      ? '<table><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Disc</th><th class="num">GST</th><th class="num">Total</th></tr></thead><tbody>' +
+      ? '<table><thead><tr><th>#</th><th>Item &amp; Details</th>' +
+        (showGst ? '<th>HSN</th>' : '') +
+        '<th class="num">Qty</th><th class="num">Rate</th><th class="num">Disc</th>' +
+        (showGst ? '<th class="num">Taxable</th><th class="num">GST %</th><th class="num">GST Amt</th>' : '') +
+        '<th class="num">Amount</th></tr></thead><tbody>' +
         items
           .map(
-            (it) =>
+            (it, idx) =>
               '<tr><td>' +
+              (idx + 1) +
+              '</td><td><b>' +
               esc(it.name) +
+              '</b>' +
+              (it.description ? '<br><small>' + esc(it.description) + '</small>' : '') +
               (it.serialNumbers?.length ? '<br><small>IMEI/SN: ' + esc(it.serialNumbers.join(', ')) + '</small>' : '') +
-              '</td><td class="num">' +
+              '</td>' +
+              (showGst ? '<td>' + esc(it.hsn || '—') + '</td>' : '') +
+              '<td class="num">' +
               it.qty +
               ' ' +
               esc(it.unit || 'Piece') +
@@ -1193,9 +1362,17 @@ function printTransaction(e) {
               money(it.rate) +
               '</td><td class="num">' +
               money(it.discount || 0) +
-              '</td><td class="num">' +
-              money(it.taxAmount || 0) +
-              '</td><td class="num">' +
+              '</td>' +
+              (showGst
+                ? '<td class="num">' +
+                  money(it.taxableAmount ?? Number(it.total || 0) - Number(it.taxAmount || 0)) +
+                  '</td><td class="num">' +
+                  Number(it.taxRate || 0) +
+                  '%</td><td class="num">' +
+                  money(it.taxAmount || 0) +
+                  '</td>'
+                : '') +
+              '<td class="num">' +
               money(it.total) +
               '</td></tr>'
           )
@@ -1203,16 +1380,24 @@ function printTransaction(e) {
         '</tbody></table>'
       : '<p>' + esc(e.note) + '</p>') +
     '<div style="margin-top:12px;text-align:right">' +
-    '<div>Discount: <b>' +
-    money(e.discountTotal || 0) +
+    '<div>Subtotal: <b>' +
+    money(e.subtotal ?? e.amount) +
     '</b></div>' +
-    '<div>GST / Tax: <b>' +
-    money(e.taxTotal || 0) +
-    '</b></div>' +
-    '<div>Total Amount: <b>' +
+    (Number(e.discountTotal || 0) > 0 ? '<div>Discount: <b>-' + money(e.discountTotal) + '</b></div>' : '') +
+    (showGst
+      ? '<div>Taxable: <b>' +
+        money(e.taxableTotal ?? 0) +
+        '</b></div><div>GST Total: <b>' +
+        money(e.taxTotal || 0) +
+        '</b></div>'
+      : '') +
+    (Number(e.roundOff || 0) !== 0
+      ? '<div>Round Off: <b>' + (e.roundOff > 0 ? '+' : '') + money(e.roundOff) + '</b></div>'
+      : '') +
+    '<div style="font-size:16px;margin-top:4px">Grand Total: <b>' +
     money(e.amount) +
     '</b></div>' +
-    '<div>Amount Paid: <b>' +
+    '<div>Amount Received: <b>' +
     money(e.receivedAmount ?? (e.channel === 'Credit' ? 0 : e.amount)) +
     '</b></div>' +
     '<div>Balance Due: <b>' +
@@ -1221,14 +1406,28 @@ function printTransaction(e) {
     '<div>Payment Method: <b>' +
     esc(e.paymentType || e.channel || 'Cash') +
     '</b></div></div>' +
+    (state.warrantyInfo
+      ? '<div style="margin-top:12px;font-size:12px"><b>Warranty:</b> ' + esc(state.warrantyInfo) + '</div>'
+      : '') +
     (e.terms || state.invoiceTerms
-      ? '<div style="margin-top:14px;font-size:12px"><b>Terms &amp; Conditions:</b> ' +
+      ? '<div style="margin-top:8px;font-size:12px"><b>Terms &amp; Conditions:</b> ' +
         esc(e.terms || state.invoiceTerms) +
         '</div>'
       : '') +
-    '<div style="margin-top:16px;text-align:center;font-weight:700">' +
+    '<div style="margin-top:18px;text-align:right;font-size:12px">For ' +
+    esc(state.shop) +
+    '<div style="margin-top:22px;font-weight:700">' +
+    esc(state.signatureText || 'Authorised Signatory') +
+    '</div></div>' +
+    '<div style="margin-top:14px;text-align:center;font-weight:700">' +
     esc(state.invoiceThankYou || 'Thank you for shopping with Bismillah Mobiles!') +
-    '</div>';
+    '</div>' +
+    (state.websiteUrl
+      ? '<div style="margin-top:4px;text-align:center;font-size:12px">Visit our website: ' +
+        esc(state.websiteUrl) +
+        '</div>'
+      : '') +
+    '<div style="margin-top:4px;text-align:center;font-size:11px;color:#64748b">This is a computer-generated invoice.</div>';
 
   if (typeof window.print === 'function') window.print();
 }
@@ -1246,24 +1445,17 @@ function formatWhatsAppDigits(rawPhone) {
   return digits;
 }
 
-function buildInvoiceShareText(e) {
-  const party = state.parties.find((p) => p.id === e.party);
-  const invNo = e.invoiceNo || e.id.slice(0, 8).toUpperCase();
-  const paid = e.receivedAmount ?? (e.channel === 'Credit' ? 0 : e.amount);
-  const bal = e.balanceDue ?? 0;
-  return (
-    `${state.shop}\n` +
-    `Invoice #${invNo} (${shortDate(e.date)})\n` +
-    `Customer: ${party?.name || 'Walk-in / Cash'}\n` +
-    `Total: ${money(e.amount)} | Paid: ${money(paid)} | Balance Due: ${money(bal)}\n` +
-    `${state.invoiceThankYou || 'Thank you for shopping with Bismillah Mobiles!'}`
-  );
+function formatInvoicePdfFilename(e) {
+  const raw = String(e?.invoiceNo || e?.id?.slice(0, 8) || 'invoice').trim();
+  const stripped = raw.replace(/^inv[-_/\s]*/i, '');
+  const cleanNum = (stripped || raw).replace(/[^A-Za-z0-9_-]/g, '-').replace(/^-+|-+$/g, '');
+  return `Bismillah-Mobiles-INV-${cleanNum || '0000'}.pdf`;
 }
 
 function buildWhatsAppChatUrl(e) {
   const digits = formatWhatsAppDigits(getEntryCustomerPhone(e));
   if (!digits) return '';
-  return `https://wa.me/${digits}?text=${encodeURIComponent(buildInvoiceShareText(e))}`;
+  return `https://wa.me/${digits}`;
 }
 
 function openCustomerWhatsAppChat(e) {
@@ -1276,6 +1468,13 @@ function openCustomerWhatsAppChat(e) {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
   return true;
+}
+
+const preparedPdfCache = new Map();
+const pendingPdfRequests = new Map();
+
+function pdfCacheKey(e) {
+  return [e?.id || '', e?.invoiceNo || '', Number(e?.amount || 0), Number(e?.receivedAmount || 0)].join('|');
 }
 
 async function fetchInvoicePdfBlob(entryId) {
@@ -1291,84 +1490,172 @@ async function fetchInvoicePdfBlob(entryId) {
   return res.blob();
 }
 
+function prepareInvoicePdfFile(e) {
+  const key = pdfCacheKey(e);
+  const cached = preparedPdfCache.get(key);
+  if (cached) return Promise.resolve(cached);
+  if (pendingPdfRequests.has(key)) return pendingPdfRequests.get(key);
+
+  const filename = formatInvoicePdfFilename(e);
+  const promise = fetchInvoicePdfBlob(e.id)
+    .then((blob) => {
+      const pdfBlob =
+        blob && blob.type === 'application/pdf' ? blob : new Blob([blob], { type: 'application/pdf' });
+      const file =
+        typeof File === 'function' ? new File([pdfBlob], filename, { type: 'application/pdf' }) : null;
+      const entry = { blob: pdfBlob, file, filename };
+      if (preparedPdfCache.size > 15) {
+        const firstKey = preparedPdfCache.keys().next().value;
+        if (firstKey) preparedPdfCache.delete(firstKey);
+      }
+      preparedPdfCache.set(key, entry);
+      pendingPdfRequests.delete(key);
+      return entry;
+    })
+    .catch((err) => {
+      pendingPdfRequests.delete(key);
+      throw err;
+    });
+
+  pendingPdfRequests.set(key, promise);
+  return promise;
+}
+
 async function downloadInvoicePdf(e) {
-  const invNo = (e.invoiceNo || e.id.slice(0, 8).toUpperCase()).replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const blob = await fetchInvoicePdfBlob(e.id);
-  download(`Invoice-${invNo}.pdf`, blob, 'application/pdf');
+  const prepared = await prepareInvoicePdfFile(e);
+  download(prepared.filename, prepared.blob, 'application/pdf');
+  return prepared;
+}
+
+function openWhatsAppManualFallbackModal(e, filename) {
+  const custPhone = getEntryCustomerPhone(e);
+  openForm(
+    'Attach PDF in WhatsApp',
+    '<div style="font-size:13.5px;line-height:1.5">' +
+      '<p style="margin-top:0">Your browser cannot attach PDF files directly through native share, so the invoice PDF has been downloaded to your device:</p>' +
+      '<div class="card" style="padding:10px;margin-bottom:10px;font-weight:700;word-break:break-all">' +
+      esc(filename) +
+      '</div>' +
+      '<ol style="padding-left:18px;margin:8px 0">' +
+      '<li>Tap <b>Open Customer Chat</b> below (or open WhatsApp).</li>' +
+      '<li>Tap the attachment clip icon and select <b>Document</b>.</li>' +
+      '<li>Pick <b>' +
+      esc(filename) +
+      '</b> from your Downloads folder and tap Send.</li>' +
+      '</ol>' +
+      (custPhone
+        ? '<button type="button" id="waManualChatBtn" style="width:100%;background:#169c51;color:#fff;border-color:transparent;margin-top:6px">Open Customer Chat (' +
+          esc(custPhone) +
+          ')</button>'
+        : '<div class="muted" style="margin-top:6px">No customer mobile number is saved on this invoice. Open WhatsApp manually and select your customer.</div>') +
+      '</div>',
+    null,
+    { infoOnly: true }
+  );
+  const btn = document.getElementById('waManualChatBtn');
+  if (btn) btn.onclick = () => openCustomerWhatsAppChat(e);
 }
 
 async function shareInvoiceViaWhatsApp(e) {
   const invNo = e.invoiceNo || e.id.slice(0, 8).toUpperCase();
-  const safeNo = invNo.replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const filename = `Invoice-${safeNo}.pdf`;
-  const text = buildInvoiceShareText(e);
+  const key = pdfCacheKey(e);
+  // Use pre-prepared File synchronously when cached to preserve transient user gesture
+  const prepared = preparedPdfCache.get(key) || (await prepareInvoicePdfFile(e));
+  const { blob, file, filename } = prepared;
 
-  const blob = await fetchInvoicePdfBlob(e.id);
-  if (typeof File === 'function' && typeof navigator !== 'undefined' && navigator.canShare) {
+  if (
+    file &&
+    typeof File === 'function' &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.canShare === 'function' &&
+    typeof navigator.share === 'function'
+  ) {
+    let canShareFiles = false;
     try {
-      const file = new File([blob], filename, { type: 'application/pdf' });
-      if (navigator.canShare({ files: [file] })) {
+      canShareFiles = Boolean(navigator.canShare({ files: [file] }));
+    } catch {
+      canShareFiles = false;
+    }
+    if (canShareFiles) {
+      try {
         await navigator.share({
           files: [file],
           title: `${state.shop} - Invoice ${invNo}`,
-          text,
         });
-        return { method: 'native-file-share' };
+        return { method: 'native-file-share', filename };
+      } catch (err) {
+        if (err && err.name === 'AbortError') return { method: 'cancelled', filename };
       }
-    } catch (err) {
-      if (err && err.name === 'AbortError') return { method: 'cancelled' };
     }
   }
 
-  // Fallback for desktop / browsers without PDF file share: download PDF and open WhatsApp chat
+  // Unsupported browser or desktop fallback: download actual PDF & guide manual WhatsApp attachment
   download(filename, blob, 'application/pdf');
-  const chatUrl = buildWhatsAppChatUrl(e);
-  if (chatUrl && typeof window.open === 'function') {
-    window.open(chatUrl, '_blank', 'noopener,noreferrer');
-    return { method: 'download-and-chat', chatUrl };
-  }
-  alert('PDF downloaded. No customer mobile number is saved, so please attach the PDF manually in WhatsApp.');
-  return { method: 'download-only' };
+  openWhatsAppManualFallbackModal(e, filename);
+  return { method: 'download-manual-attach', filename };
 }
 
 function previewInvoiceModal(e) {
+  prepareInvoicePdfFile(e).catch(() => {});
   const party = state.parties.find((p) => p.id === e.party);
   const custPhone = getEntryCustomerPhone(e);
+  const custAddress = e.customerAddress || party?.address || '';
+  const custGstin = e.customerGstin || party?.gstin || '';
   const invNo = e.invoiceNo || e.id.slice(0, 8).toUpperCase();
   const items = Array.isArray(e.items) && e.items.length ? e.items : [];
   const paid = e.receivedAmount ?? (e.channel === 'Credit' ? 0 : e.amount);
   const bal = e.balanceDue ?? 0;
+  const { heading, showGst } = getInvoiceHeading(e);
+  const logoSrc = state.shopLogo || '/assets/bismillah-logo.jpg';
 
   openForm(
     'Invoice Preview · #' + esc(invNo),
     '<div style="border:1px solid #dce4ee;border-radius:10px;padding:12px;background:#fff;font-size:13px">' +
-      '<div class="line" style="align-items:flex-start">' +
-      '<div><b style="font-size:15px">' +
+      '<div class="line" style="align-items:flex-start;gap:10px">' +
+      '<div style="display:flex;gap:8px;align-items:flex-start">' +
+      '<img src="' +
+      esc(logoSrc) +
+      '" alt="Shop Logo" style="width:44px;height:44px;object-fit:contain;border-radius:6px">' +
+      '<div><b style="font-size:14.5px">' +
       esc(state.shop) +
       '</b>' +
       (state.shopAddress ? '<div class="muted">' + esc(state.shopAddress) + '</div>' : '') +
-      (state.phone ? '<div class="muted">Phone: ' + esc(state.phone) + '</div>' : '') +
+      (state.phone ? '<div class="muted">Contact: ' + esc(state.phone) + '</div>' : '') +
       (state.websiteUrl ? '<div style="color:var(--blue)">' + esc(state.websiteUrl) + '</div>' : '') +
-      '</div>' +
-      '<div style="text-align:right"><b>' +
+      (showGst && state.gstin ? '<div style="font-weight:700">GSTIN: ' + esc(state.gstin) + '</div>' : '') +
+      '</div></div>' +
+      '<div style="text-align:right"><b style="color:var(--blue)">' +
+      esc(heading) +
+      '</b><div><b>' +
       esc(invNo) +
-      '</b><div class="muted">' +
+      '</b></div><div class="muted">' +
       esc(shortDate(e.date)) +
+      (e.entryTime ? ' · ' + esc(e.entryTime) : '') +
       '</div></div></div>' +
       '<hr style="border:0;border-top:1px solid #eef2f6;margin:10px 0">' +
       '<div><b>Customer:</b> ' +
-      esc(party?.name || 'Walk-in / Cash') +
+      esc(party?.name || 'Walk-in Customer') +
       (custPhone ? ' (' + esc(custPhone) + ')' : '') +
+      (custAddress ? '<div class="muted">' + esc(custAddress) + '</div>' : '') +
+      (custGstin ? '<div><b>Customer GSTIN:</b> ' + esc(custGstin) + '</div>' : '') +
+      (e.stateOfSupply ? '<div class="muted">Place of Supply: ' + esc(e.stateOfSupply) + '</div>' : '') +
       '</div>' +
       '<div style="margin-top:8px">' +
       (items.length
         ? items
             .map(
               (it) =>
-                '<div class="line" style="padding:4px 0;border-bottom:1px solid #f4f7fb"><span>' +
+                '<div class="line" style="padding:5px 0;border-bottom:1px solid #f4f7fb;align-items:flex-start"><span><b>' +
                 esc(it.name) +
-                ' × ' +
+                '</b> × ' +
                 it.qty +
+                ' ' +
+                esc(it.unit || 'Pcs') +
+                (it.hsn ? ' <small class="muted">(HSN: ' + esc(it.hsn) + ')</small>' : '') +
+                (showGst && Number(it.taxRate || 0) > 0
+                  ? ' <small class="muted">[GST ' + Number(it.taxRate) + '%: ' + money(it.taxAmount || 0) + ']</small>'
+                  : '') +
+                (it.description ? '<br><small class="muted">' + esc(it.description) + '</small>' : '') +
                 (it.serialNumbers?.length
                   ? '<br><small class="muted">IMEI/SN: ' + esc(it.serialNumbers.join(', ')) + '</small>'
                   : '') +
@@ -1382,11 +1669,18 @@ function previewInvoiceModal(e) {
       '<div style="margin-top:10px;text-align:right">' +
       '<div>Subtotal: ' +
       money(e.subtotal ?? e.amount) +
-      ' · Discount: ' +
-      money(e.discountTotal || 0) +
-      ' · GST: ' +
-      money(e.taxTotal || 0) +
+      (Number(e.discountTotal || 0) > 0 ? ' · Discount: -' + money(e.discountTotal) : '') +
       '</div>' +
+      (showGst
+        ? '<div class="muted">Taxable: ' +
+          money(e.taxableTotal ?? 0) +
+          ' · GST: ' +
+          money(e.taxTotal || 0) +
+          '</div>'
+        : '') +
+      (Number(e.roundOff || 0) !== 0
+        ? '<div class="muted">Round Off: ' + (e.roundOff > 0 ? '+' : '') + money(e.roundOff) + '</div>'
+        : '') +
       '<div style="font-size:15px;margin-top:4px"><b>Total: ' +
       money(e.amount) +
       '</b></div>' +
@@ -1400,8 +1694,13 @@ function previewInvoiceModal(e) {
       '<div class="muted">Payment: ' +
       esc(e.paymentType || e.channel || 'Cash') +
       '</div></div>' +
+      (state.warrantyInfo
+        ? '<div class="muted" style="margin-top:6px;font-size:11.5px"><b>Warranty:</b> ' +
+          esc(state.warrantyInfo) +
+          '</div>'
+        : '') +
       (e.terms || state.invoiceTerms
-        ? '<div class="muted" style="margin-top:8px;font-size:11.5px"><b>Terms:</b> ' +
+        ? '<div class="muted" style="margin-top:6px;font-size:11.5px"><b>Terms:</b> ' +
           esc(e.terms || state.invoiceTerms) +
           '</div>'
         : '') +
@@ -1410,7 +1709,7 @@ function previewInvoiceModal(e) {
       '</div></div>' +
       '<div class="btn-row" style="margin-bottom:0">' +
       '<button type="button" class="primary" id="pvDlPdfBtn">Download PDF</button>' +
-      '<button type="button" style="background:#169c51;color:#fff;border-color:transparent" id="pvWaShareBtn">Share via WhatsApp</button>' +
+      '<button type="button" style="background:#169c51;color:#fff;border-color:transparent" id="pvWaShareBtn">Share PDF via WhatsApp</button>' +
       '<button type="button" id="pvPrintBtn">Print Invoice</button>' +
       '</div>',
     null,
@@ -1425,8 +1724,9 @@ function previewInvoiceModal(e) {
 }
 
 function openSaleSuccessPopup(e) {
+  prepareInvoicePdfFile(e).catch(() => {});
   const party = state.parties.find((p) => p.id === e.party);
-  const custName = party?.name || 'Walk-in / Cash';
+  const custName = party?.name || 'Walk-in Customer';
   const custPhone = getEntryCustomerPhone(e);
   const invNo = e.invoiceNo || e.id.slice(0, 8).toUpperCase();
 
@@ -1442,11 +1742,9 @@ function openSaleSuccessPopup(e) {
       '<div class="line"><span>Customer</span><b>' +
       esc(custName) +
       '</b></div>' +
-      (custPhone
-        ? '<div class="line" style="margin-top:6px"><span>Mobile</span><b>' +
-          esc(custPhone) +
-          '</b></div>'
-        : '') +
+      '<div class="line" style="margin-top:6px"><span>Mobile</span><b>' +
+      esc(custPhone || 'Not provided') +
+      '</b></div>' +
       '<div class="line" style="margin-top:6px"><span>Total Amount</span><b style="font-size:16px">' +
       money(e.amount) +
       '</b></div>' +
@@ -1461,7 +1759,7 @@ function openSaleSuccessPopup(e) {
       '<div class="btn-row" style="flex-direction:column;gap:8px;margin:0">' +
       '<button type="button" id="ssPreviewBtn" style="width:100%">Preview Invoice</button>' +
       '<button type="button" id="ssPdfBtn" class="primary" style="width:100%">Download PDF</button>' +
-      '<button type="button" id="ssWaBtn" style="width:100%;background:#169c51;color:#fff;border-color:transparent">Share via WhatsApp</button>' +
+      '<button type="button" id="ssWaBtn" style="width:100%;background:#169c51;color:#fff;border-color:transparent">Share PDF via WhatsApp</button>' +
       (custPhone
         ? '<button type="button" id="ssChatBtn" style="width:100%">Open Customer Chat</button>'
         : '') +
@@ -1486,10 +1784,14 @@ function openSaleSuccessPopup(e) {
 }
 
 async function shareTransaction(e) {
+  prepareInvoicePdfFile(e).catch(() => {});
+  const custPhone = getEntryCustomerPhone(e);
   openSheet(
     'Share Invoice · #' + (e.invoiceNo || e.id.slice(0, 8).toUpperCase()),
     '<button type="button" class="list-row" id="shWaPdf">Share PDF via WhatsApp</button>' +
-      '<button type="button" class="list-row" id="shWaChat">Open Customer Chat (WhatsApp)</button>' +
+      (custPhone
+        ? '<button type="button" class="list-row" id="shWaChat">Open Customer Chat (WhatsApp)</button>'
+        : '') +
       '<button type="button" class="list-row" id="shDlPdf">Download PDF Invoice</button>' +
       '<button type="button" class="list-row" id="shPreview">Preview Invoice</button>',
     () => {
@@ -1497,10 +1799,13 @@ async function shareTransaction(e) {
         closeSheet();
         shareInvoiceViaWhatsApp(e).catch((err) => alert(err.message));
       };
-      document.getElementById('shWaChat').onclick = () => {
-        closeSheet();
-        openCustomerWhatsAppChat(e);
-      };
+      const chatBtn = document.getElementById('shWaChat');
+      if (chatBtn) {
+        chatBtn.onclick = () => {
+          closeSheet();
+          openCustomerWhatsAppChat(e);
+        };
+      }
       document.getElementById('shDlPdf').onclick = () => {
         closeSheet();
         downloadInvoicePdf(e).catch((err) => alert(err.message));

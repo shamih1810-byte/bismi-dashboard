@@ -390,6 +390,7 @@ function openItemFilterSheet() {
 }
 
 function openTxMenuSheet(entry) {
+  prepareInvoicePdfFile(entry).catch(() => {});
   const isOrder = entry.type === 'Sale Order' || entry.type === 'Purchase Order';
   const isBill = ['Sale', 'Sale Order', 'Credit Note', 'Purchase', 'Purchase Order', 'Debit Note'].includes(
     entry.type
@@ -398,7 +399,7 @@ function openTxMenuSheet(entry) {
     entry.type + ' #' + (entry.invoiceNo || entry.id.slice(0, 8).toUpperCase()),
     '<button type="button" class="list-row" id="txMenuPreview">Preview Invoice</button>' +
       '<button type="button" class="list-row" id="txMenuPdf">Download PDF</button>' +
-      '<button type="button" class="list-row" id="txMenuWa">Share via WhatsApp</button>' +
+      '<button type="button" class="list-row" id="txMenuWa">Share PDF via WhatsApp</button>' +
       '<button type="button" class="list-row" id="txMenuWaChat">Open Customer Chat</button>' +
       '<button type="button" class="list-row" id="txMenuPrint">Print Invoice</button>' +
       '<button type="button" class="list-row" id="txMenuEdit">Edit transaction</button>' +
@@ -1378,6 +1379,11 @@ function partyForm(p, onCreated = null) {
     p ? 'Edit party' : 'New party',
     input('Party name', 'name', p?.name, 'required') +
       input('Phone number', 'phone', p?.phone, 'type="tel"') +
+      input('Address (optional)', 'address', p?.address || '') +
+      '<div class="grid-2">' +
+      input('State (optional)', 'state', p?.state || '') +
+      input('GSTIN (optional)', 'gstin', p?.gstin || '', 'maxlength="20"') +
+      '</div>' +
       input('Party group', 'group', p?.group || 'General', 'list="partyGroupDatalist"') +
       '<datalist id="partyGroupDatalist">' +
       existingGroups.map((g) => '<option value="' + esc(g) + '">').join('') +
@@ -1411,6 +1417,9 @@ function partyForm(p, onCreated = null) {
         body: JSON.stringify({
           name: d.name.trim(),
           phone: d.phone.trim(),
+          address: (d.address || '').trim(),
+          state: (d.state || '').trim(),
+          gstin: (d.gstin || '').trim().toUpperCase(),
           group: (d.group || 'General').trim() || 'General',
           open,
           date: p?.date || today(),
@@ -1895,16 +1904,37 @@ async function act(a) {
     return transaction(a.replace(/^Add /, ''));
   }
   if (a === 'company' || a === 'invoiceSettings') {
-    return openForm(
+    let customLogo = state.shopLogo || '';
+    const previewSrc = customLogo || '/assets/bismillah-logo.jpg';
+    openForm(
       'Invoice & Shop Settings',
       input('Shop name', 'shop', state.shop, 'required') +
+        '<div style="display:flex;align-items:center;gap:10px;margin:8px 0 12px">' +
+        '<img id="invLogoPreview" src="' +
+        esc(previewSrc) +
+        '" alt="Shop logo preview" style="width:52px;height:52px;object-fit:contain;border:1px solid var(--line);border-radius:8px;background:#fff">' +
+        '<div style="flex:1"><label style="margin:0">Shop Logo (optional override)<input type="file" name="shopLogoFile" accept="image/*"></label>' +
+        '<button type="button" id="resetShopLogoBtn" class="plain" style="padding:2px 0;font-size:12px">Use Default Bismillah Logo</button></div>' +
+        '</div>' +
+        input('Shop contact number', 'phone', state.phone || '', 'type="tel"') +
+        input('Website URL', 'websiteUrl', state.websiteUrl || '', 'type="url"') +
         '<label>Shop address<textarea name="shopAddress" rows="2">' +
         esc(state.shopAddress || '') +
         '</textarea></label>' +
-        input('Shop contact number', 'phone', state.phone || '', 'type="tel"') +
-        input('Company email (optional)', 'email', state.email || '', 'type="email"') +
-        input('Official website URL (optional)', 'websiteUrl', state.websiteUrl || '', 'type="url"') +
-        input('GSTIN (optional)', 'gstin', state.gstin || '') +
+        '<label class="sheet-opt" style="padding:6px 0"><span>GST Registered (issue TAX INVOICE &amp; charge GST)</span><input type="checkbox" name="gstRegistered"' +
+        (state.gstRegistered ? ' checked' : '') +
+        '></label>' +
+        '<div class="grid-2">' +
+        input('GSTIN', 'gstin', state.gstin || '', 'maxlength="20"') +
+        input('Business State', 'defaultState', state.defaultState || '') +
+        '</div>' +
+        '<div class="grid-2">' +
+        input('Invoice prefix', 'invoicePrefix', state.invoicePrefix || 'INV', 'maxlength="12"') +
+        input('Authorised signatory', 'signatureText', state.signatureText || 'Authorised Signatory', 'maxlength="120"') +
+        '</div>' +
+        '<label>Warranty information<textarea name="warrantyInfo" rows="2">' +
+        esc(state.warrantyInfo || '') +
+        '</textarea></label>' +
         '<label>Default Terms &amp; Conditions<textarea name="invoiceTerms" rows="2">' +
         esc(state.invoiceTerms || '') +
         '</textarea></label>' +
@@ -1912,18 +1942,30 @@ async function act(a) {
           'Thank-you message',
           'invoiceThankYou',
           state.invoiceThankYou || 'Thank you for shopping with Bismillah Mobiles!'
-        ),
+        ) +
+        input('Company email (optional)', 'email', state.email || '', 'type="email"'),
       async (d) => {
         if (!d.shop.trim()) throw Error('Enter the shop name.');
+        const gstReg = Boolean(d.gstRegistered);
+        const gstVal = (d.gstin || '').trim().toUpperCase();
+        if (gstReg && !gstVal) {
+          throw Error('Enter a valid GSTIN before enabling GST Registered status.');
+        }
         const res = await api('/api/settings', {
           method: 'PUT',
           body: JSON.stringify({
             shop: d.shop.trim(),
+            shopLogo: customLogo,
             shopAddress: (d.shopAddress || '').trim(),
             phone: (d.phone || '').trim(),
             email: (d.email || '').trim(),
             websiteUrl: (d.websiteUrl || '').trim(),
-            gstin: (d.gstin || '').trim(),
+            gstRegistered: gstReg,
+            gstin: gstVal,
+            defaultState: (d.defaultState || '').trim(),
+            invoicePrefix: (d.invoicePrefix || 'INV').trim(),
+            warrantyInfo: (d.warrantyInfo || '').trim(),
+            signatureText: (d.signatureText || 'Authorised Signatory').trim(),
             invoiceTerms: (d.invoiceTerms || '').trim(),
             invoiceThankYou: (d.invoiceThankYou || '').trim(),
           }),
@@ -1932,6 +1974,42 @@ async function act(a) {
       },
       { btnClass: 'primary', saveLabel: 'Save Settings' }
     );
+
+    const logoInput = form.elements.shopLogoFile;
+    const prevImg = document.getElementById('invLogoPreview');
+    const resetLogoBtn = document.getElementById('resetShopLogoBtn');
+    const saveSettingsBtn = document.getElementById('modalSave');
+    if (logoInput) {
+      logoInput.onchange = () => {
+        const f = logoInput.files[0];
+        if (!f) return;
+        if (f.size > 700000) {
+          alert('Choose a logo image under 700 KB.');
+          logoInput.value = '';
+          return;
+        }
+        if (saveSettingsBtn) saveSettingsBtn.disabled = true;
+        const r = new FileReader();
+        r.onload = () => {
+          customLogo = r.result;
+          if (prevImg) prevImg.src = customLogo;
+          if (saveSettingsBtn) saveSettingsBtn.disabled = false;
+        };
+        r.onerror = () => {
+          if (saveSettingsBtn) saveSettingsBtn.disabled = false;
+          alert('Could not read logo image.');
+        };
+        r.readAsDataURL(f);
+      };
+    }
+    if (resetLogoBtn) {
+      resetLogoBtn.onclick = () => {
+        customLogo = '';
+        if (logoInput) logoInput.value = '';
+        if (prevImg) prevImg.src = '/assets/bismillah-logo.jpg';
+      };
+    }
+    return;
   }
   if (a === 'backup') {
     try {
@@ -2027,6 +2105,7 @@ function edit(old, defaultKind = 'Product') {
       '<section id="priceFields">' +
       input('Sale price (₹)', 'sale', p.sale ?? 0, number) +
       input('Purchase price (₹)', 'cost', p.cost ?? 0, number) +
+      '<div class="grid-2">' +
       opt(
         'Price basis',
         'basis',
@@ -2034,6 +2113,8 @@ function edit(old, defaultKind = 'Product') {
           (v) => [v, v]
         )
       ) +
+      input('GST Rate (%)', 'taxRate', p.taxRate ?? 0, 'type="number" min="0" max="100" step="0.01"') +
+      '</div>' +
       '</section>' +
       '<section hidden id="stockFields">' +
       (old
@@ -2057,6 +2138,7 @@ function edit(old, defaultKind = 'Product') {
         mrp: Number(d.mrp || 0),
         quality: d.quality || '',
         basis: d.basis,
+        taxRate: Number(d.taxRate || 0),
         photo,
         sale: Number(d.sale),
         cost: Number(d.cost),

@@ -12,12 +12,14 @@ import {
   createOrUpdateProduct,
   deleteTransaction,
   exportBackup,
+  getInvoiceData,
   getStoreState,
   recordTransaction,
   restoreBackup,
   updateSettings,
   updateTransaction,
 } from './store-service.js';
+import { generateInvoicePdfBuffer, sanitizeInvoiceFilename } from './pdf-invoice.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
 
@@ -193,6 +195,30 @@ export function createApp({ db, config }) {
       const result = await deleteTransaction(db, req.params.id);
       const state = await getStoreState(db);
       res.json({ ...result, state });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/invoices/:id', async (req, res, next) => {
+    try {
+      const data = await getInvoiceData(db, req.params.id);
+      res.json(data);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/invoices/:id/pdf', async (req, res, next) => {
+    try {
+      const data = await getInvoiceData(db, req.params.id);
+      const pdfBuffer = await generateInvoicePdfBuffer(data);
+      const filename = sanitizeInvoiceFilename(data.entry);
+      const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `${disposition}; filename="${filename}"`);
+      res.setHeader('Content-Length', String(pdfBuffer.length));
+      res.send(pdfBuffer);
     } catch (err) {
       next(err);
     }

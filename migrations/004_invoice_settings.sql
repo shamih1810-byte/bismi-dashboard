@@ -1,0 +1,9 @@
+ALTER TABLE store_settings
+  ADD COLUMN IF NOT EXISTS shop_address TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS website_url TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS gstin TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS invoice_terms TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS invoice_thank_you TEXT NOT NULL DEFAULT 'Thank you for shopping with Bismillah Mobiles!';
+
+ALTER TABLE entries
+  ADD COLUMN IF NOT EXISTS customer_phone TEXT NOT NULL DEFAULT '';

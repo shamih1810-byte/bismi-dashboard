@@ -161,6 +161,7 @@ function mapEntry(row, includeDetails = false) {
     entry.attachments = parseJsonField(row.attachments_json, []);
     entry.cashDelta = Number(row.cash_delta ?? 0);
     entry.bankDelta = Number(row.bank_delta ?? 0);
+    entry.customerPhone = row.customer_phone || '';
   }
   return entry;
 }
@@ -220,7 +221,9 @@ export async function getStoreState(db) {
   const [settingsRes, accountsRes, productsRes, partiesRes, entriesRes, logsRes] =
     await Promise.all([
       db.query(
-        'SELECT shop_name, email, phone, reports_tutorial_dismissed, next_invoice_seq, next_bill_seq, default_state, item_field_config FROM store_settings WHERE id = 1'
+        `SELECT shop_name, email, phone, reports_tutorial_dismissed, next_invoice_seq, next_bill_seq,
+                default_state, item_field_config, shop_address, website_url, gstin, invoice_terms, invoice_thank_you
+         FROM store_settings WHERE id = 1`
       ),
       db.query('SELECT id, balance FROM accounts'),
       db.query('SELECT * FROM products ORDER BY sort_order ASC, created_at ASC'),
@@ -237,6 +240,12 @@ export async function getStoreState(db) {
   const nextInvoiceSeq = Number(settings.next_invoice_seq || 1);
   const nextBillSeq = Number(settings.next_bill_seq || 1);
   const defaultState = settings.default_state || '';
+  const shopAddress = settings.shop_address || '';
+  const websiteUrl = settings.website_url || '';
+  const gstin = settings.gstin || '';
+  const invoiceTerms = settings.invoice_terms || '';
+  const invoiceThankYou =
+    settings.invoice_thank_you || 'Thank you for shopping with Bismillah Mobiles!';
   const itemFieldConfig = parseJsonField(settings.item_field_config, {
     batch: true,
     serial: true,
@@ -261,6 +270,11 @@ export async function getStoreState(db) {
     nextInvoiceSeq,
     nextBillSeq,
     defaultState,
+    shopAddress,
+    websiteUrl,
+    gstin,
+    invoiceTerms,
+    invoiceThankYou,
     itemFieldConfig,
     products,
     log,
@@ -297,7 +311,9 @@ export async function exportBackup(db) {
 
 export async function updateSettings(db, input = {}) {
   const curRes = await db.query(
-    'SELECT shop_name, email, phone, reports_tutorial_dismissed, default_state, item_field_config FROM store_settings WHERE id = 1'
+    `SELECT shop_name, email, phone, reports_tutorial_dismissed, default_state, item_field_config,
+            shop_address, website_url, gstin, invoice_terms, invoice_thank_you
+     FROM store_settings WHERE id = 1`
   );
   const cur = curRes.rows[0] || {
     shop_name: 'Bismillah Mobiles',
@@ -305,6 +321,11 @@ export async function updateSettings(db, input = {}) {
     phone: '',
     reports_tutorial_dismissed: false,
     default_state: '',
+    shop_address: '',
+    website_url: '',
+    gstin: '',
+    invoice_terms: '',
+    invoice_thank_you: 'Thank you for shopping with Bismillah Mobiles!',
     item_field_config: { batch: true, serial: true, mrp: true, quality: true },
   };
 
@@ -329,6 +350,30 @@ export async function updateSettings(db, input = {}) {
       ? String(input.defaultState ?? '').trim()
       : cur.default_state || '';
 
+  const shopAddress =
+    input.shopAddress !== undefined
+      ? String(input.shopAddress ?? '').trim()
+      : cur.shop_address || '';
+
+  const websiteUrl =
+    input.websiteUrl !== undefined
+      ? String(input.websiteUrl ?? '').trim()
+      : cur.website_url || '';
+
+  const gstin =
+    input.gstin !== undefined ? String(input.gstin ?? '').trim() : cur.gstin || '';
+
+  const invoiceTerms =
+    input.invoiceTerms !== undefined
+      ? String(input.invoiceTerms ?? '').trim()
+      : cur.invoice_terms || '';
+
+  const invoiceThankYou =
+    input.invoiceThankYou !== undefined
+      ? String(input.invoiceThankYou ?? '').trim() ||
+        'Thank you for shopping with Bismillah Mobiles!'
+      : cur.invoice_thank_you || 'Thank you for shopping with Bismillah Mobiles!';
+
   const itemFieldConfig =
     input.itemFieldConfig !== undefined && typeof input.itemFieldConfig === 'object'
       ? input.itemFieldConfig
@@ -340,8 +385,10 @@ export async function updateSettings(db, input = {}) {
         });
 
   await db.query(
-    `INSERT INTO store_settings (id, shop_name, email, phone, reports_tutorial_dismissed, default_state, item_field_config, updated_at)
-     VALUES (1, $1, $2, $3, $4, $5, $6::jsonb, NOW())
+    `INSERT INTO store_settings
+       (id, shop_name, email, phone, reports_tutorial_dismissed, default_state, item_field_config,
+        shop_address, website_url, gstin, invoice_terms, invoice_thank_you, updated_at)
+     VALUES (1, $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, NOW())
      ON CONFLICT (id) DO UPDATE SET
        shop_name = EXCLUDED.shop_name,
        email = EXCLUDED.email,
@@ -349,8 +396,25 @@ export async function updateSettings(db, input = {}) {
        reports_tutorial_dismissed = EXCLUDED.reports_tutorial_dismissed,
        default_state = EXCLUDED.default_state,
        item_field_config = EXCLUDED.item_field_config,
+       shop_address = EXCLUDED.shop_address,
+       website_url = EXCLUDED.website_url,
+       gstin = EXCLUDED.gstin,
+       invoice_terms = EXCLUDED.invoice_terms,
+       invoice_thank_you = EXCLUDED.invoice_thank_you,
        updated_at = NOW()`,
-    [shop, email, phone, dismissed, defaultState, JSON.stringify(itemFieldConfig)]
+    [
+      shop,
+      email,
+      phone,
+      dismissed,
+      defaultState,
+      JSON.stringify(itemFieldConfig),
+      shopAddress,
+      websiteUrl,
+      gstin,
+      invoiceTerms,
+      invoiceThankYou,
+    ]
   );
   return getStoreState(db);
 }
@@ -913,10 +977,16 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
     }
   }
 
+  let customerPhone = String(input.customerPhone ?? input.phone ?? '').trim();
   if (partyId) {
-    const partyRes = await tx.query('SELECT id FROM parties WHERE id = $1 FOR UPDATE', [partyId]);
+    const partyRes = await tx.query('SELECT id, phone FROM parties WHERE id = $1 FOR UPDATE', [
+      partyId,
+    ]);
     if (!partyRes.rows.length) {
       throw new HttpError(404, 'Selected party was not found.');
+    }
+    if (!customerPhone) {
+      customerPhone = partyRes.rows[0].phone || '';
     }
     if (due !== 0) {
       await tx.query('UPDATE parties SET balance = balance + $1, updated_at = NOW() WHERE id = $2', [
@@ -1004,7 +1074,7 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
         discount_total = $18, tax_total = $19, subtotal = $20, total_qty = $21,
         state_of_supply = $22, terms = $23, payments_json = $24::jsonb,
         items_json = $25::jsonb, attachments_json = $26::jsonb,
-        cash_delta = $27, bank_delta = $28
+        cash_delta = $27, bank_delta = $28, customer_phone = $29
        WHERE id = $1
        RETURNING *`,
       [
@@ -1036,6 +1106,7 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
         JSON.stringify(attachments),
         cashDelta,
         bankDelta,
+        customerPhone,
       ]
     );
     entryRow = updRes.rows[0];
@@ -1045,8 +1116,8 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
       `INSERT INTO entries
        (id, type, date, party_id, product_id, qty, unit_rate, unit_cost, amount, note, channel, due, cash,
         invoice_no, payment_type, received_amount, balance_due, discount_total, tax_total, subtotal, total_qty,
-        state_of_supply, terms, payments_json, items_json, attachments_json, cash_delta, bank_delta, idempotency_key)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,$25::jsonb,$26::jsonb,$27,$28,$29)
+        state_of_supply, terms, payments_json, items_json, attachments_json, cash_delta, bank_delta, idempotency_key, customer_phone)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,$25::jsonb,$26::jsonb,$27,$28,$29,$30)
        RETURNING *`,
       [
         entryId,
@@ -1078,6 +1149,7 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
         cashDelta,
         bankDelta,
         idempotencyKey,
+        customerPhone,
       ]
     );
     entryRow = insRes.rows[0];
@@ -1170,6 +1242,64 @@ export async function deleteTransaction(db, entryId) {
     await tx.query('DELETE FROM entries WHERE id = $1', [entryId]);
     return { ok: true, id: entryId };
   });
+}
+
+export async function getInvoiceData(db, entryId) {
+  const entryRes = await db.query('SELECT * FROM entries WHERE id = $1', [entryId]);
+  if (!entryRes.rows.length) {
+    throw new HttpError(404, 'Invoice not found.');
+  }
+  const entry = mapEntry(entryRes.rows[0], true);
+
+  const [itemsRes, partyRes, settingsRes] = await Promise.all([
+    db.query('SELECT * FROM entry_items WHERE entry_id = $1 ORDER BY seq ASC', [entryId]),
+    entry.party
+      ? db.query('SELECT * FROM parties WHERE id = $1', [entry.party])
+      : Promise.resolve({ rows: [] }),
+    db.query(
+      `SELECT shop_name, email, phone, shop_address, website_url, gstin, invoice_terms, invoice_thank_you
+       FROM store_settings WHERE id = 1`
+    ),
+  ]);
+
+  const items = itemsRes.rows.length
+    ? itemsRes.rows.map((r) => ({
+        name: r.item_name,
+        qty: Number(r.qty || 1),
+        unit: r.unit || 'Piece',
+        rate: Number(r.rate || 0),
+        taxMode: r.tax_mode || 'Without Tax',
+        taxRate: Number(r.tax_rate || 0),
+        taxAmount: Number(r.tax_amount || 0),
+        discount: Number(r.discount_amount || 0),
+        total: Number(r.total || 0),
+        description: r.description || '',
+        serialNumbers: parseJsonField(r.serial_numbers, []),
+        batch: r.batch || '',
+        mrp: Number(r.mrp || 0),
+        quality: r.quality || '',
+        barcode: r.barcode || '',
+      }))
+    : entry.items || [];
+
+  const party = partyRes.rows[0] ? mapParty(partyRes.rows[0], true) : null;
+  const s = settingsRes.rows[0] || {};
+  const shopSettings = {
+    shop: s.shop_name || 'Bismillah Mobiles',
+    email: s.email || '',
+    phone: s.phone || '',
+    shopAddress: s.shop_address || '',
+    websiteUrl: s.website_url || '',
+    gstin: s.gstin || '',
+    invoiceTerms: s.invoice_terms || '',
+    invoiceThankYou: s.invoice_thank_you || 'Thank you for shopping with Bismillah Mobiles!',
+  };
+
+  if (!entry.customerPhone && party?.phone) {
+    entry.customerPhone = party.phone;
+  }
+
+  return { entry, items, party, shopSettings };
 }
 
 export function validateBackupPayload(d) {

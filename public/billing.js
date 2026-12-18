@@ -74,7 +74,7 @@ function newBillDraft(type = 'Sale', existingEntry = null) {
       invoiceNo: existingEntry.invoiceNo || nextBillNumber(existingEntry.type),
       date: existingEntry.date || today(),
       party: existingEntry.party || '',
-      phone: p?.phone || '',
+      phone: existingEntry.customerPhone || p?.phone || '',
       items,
       discountTotal: Number(existingEntry.discountTotal || 0),
       receivedAmount: Number(existingEntry.receivedAmount ?? 0),
@@ -85,7 +85,7 @@ function newBillDraft(type = 'Sale', existingEntry = null) {
       useMultiplePayments: payments.length > 1,
       stateOfSupply: existingEntry.stateOfSupply || state.defaultState || '',
       note: '',
-      terms: existingEntry.terms || '',
+      terms: existingEntry.terms || state.invoiceTerms || '',
       attachments: Array.isArray(existingEntry.attachments) ? [...existingEntry.attachments] : [],
       idempotencyKey: crypto.randomUUID(),
     };
@@ -112,7 +112,7 @@ function newBillDraft(type = 'Sale', existingEntry = null) {
     useMultiplePayments: false,
     stateOfSupply: state.defaultState || '',
     note: '',
-    terms: '',
+    terms: state.invoiceTerms || '',
     attachments: [],
     idempotencyKey: crypto.randomUUID(),
   };
@@ -226,7 +226,8 @@ function openFieldConfigModal() {
   const cfg = state.itemFieldConfig || { batch: true, serial: true, mrp: true, quality: true };
   openForm(
     'Billing & Item Field Settings',
-    '<p class="muted" style="margin-top:0">Configure optional fields shown when adding items to Sale/Purchase bills.</p>' +
+    '<div class="btn-row" style="margin-top:0"><button type="button" id="openInvSetFromFields" class="primary">Invoice &amp; Shop Settings</button></div>' +
+      '<p class="muted" style="margin-top:0">Configure optional fields shown when adding items to Sale/Purchase bills.</p>' +
       '<label class="sheet-opt"><span>Serial / IMEI Numbers</span><input type="checkbox" name="serial"' +
       (cfg.serial !== false ? ' checked' : '') +
       '></label>' +
@@ -257,6 +258,13 @@ function openFieldConfigModal() {
     },
     { btnClass: 'primary', saveLabel: 'Save Settings' }
   );
+  const invBtn = document.getElementById('openInvSetFromFields');
+  if (invBtn) {
+    invBtn.onclick = () => {
+      modal.close();
+      act('invoiceSettings');
+    };
+  }
 }
 
 function renderSalePurchasePage(isPurchase) {
@@ -730,6 +738,7 @@ function bindSalePurchaseEvents(isPurchase) {
       invoiceNo: bill.invoiceNo.trim(),
       date: bill.date,
       party: bill.party,
+      customerPhone: bill.phone.trim(),
       items: bill.items,
       discountTotal: Number(bill.discountTotal || 0),
       receivedAmount: totals.paid,
@@ -766,11 +775,16 @@ function bindSalePurchaseEvents(isPurchase) {
         draftBill = newBillDraft(bill.type);
         render();
       } else {
+        const savedEntry = res?.entry || null;
+        const wasSale = bill.type === 'Sale' && !bill.editId;
         const dest = bill.returnScreen && !['saleForm', 'purchaseForm', 'addLineItem'].includes(bill.returnScreen)
           ? bill.returnScreen
           : 'Transactions';
         draftBill = null;
         go(dest);
+        if (wasSale && savedEntry) {
+          openSaleSuccessPopup(savedEntry);
+        }
       }
     } catch (err) {
       alert(err.message || 'Could not save bill.');
@@ -1136,6 +1150,7 @@ function bindAddLineEvents(isPurchase) {
 
 function printTransaction(e) {
   const party = state.parties.find((p) => p.id === e.party);
+  const custPhone = e.customerPhone || party?.phone || '';
   const items = Array.isArray(e.items) && e.items.length ? e.items : [];
   const printArea = document.getElementById('printArea');
   if (!printArea) return;
@@ -1145,8 +1160,11 @@ function printTransaction(e) {
     '<div><h2 style="margin:0">' +
     esc(state.shop) +
     '</h2>' +
+    (state.shopAddress ? '<div>' + esc(state.shopAddress) + '</div>' : '') +
     (state.phone ? '<div>Phone: ' + esc(state.phone) + '</div>' : '') +
     (state.email ? '<div>Email: ' + esc(state.email) + '</div>' : '') +
+    (state.websiteUrl ? '<div>Web: ' + esc(state.websiteUrl) + '</div>' : '') +
+    (state.gstin ? '<div>GSTIN: ' + esc(state.gstin) + '</div>' : '') +
     '</div>' +
     '<div style="text-align:right"><b>' +
     esc(e.type.toUpperCase()) +
@@ -1155,12 +1173,12 @@ function printTransaction(e) {
     '</div><div>Date: ' +
     esc(shortDate(e.date)) +
     '</div></div></div>' +
-    '<div style="margin:12px 0"><b>Party:</b> ' +
+    '<div style="margin:12px 0"><b>Customer:</b> ' +
     esc(party?.name || 'Walk-in / Cash') +
-    (party?.phone ? ' · ' + esc(party.phone) : '') +
+    (custPhone ? ' · Mobile: ' + esc(custPhone) : '') +
     '</div>' +
     (items.length
-      ? '<table><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Tax</th><th class="num">Total</th></tr></thead><tbody>' +
+      ? '<table><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Disc</th><th class="num">GST</th><th class="num">Total</th></tr></thead><tbody>' +
         items
           .map(
             (it) =>
@@ -1174,6 +1192,8 @@ function printTransaction(e) {
               '</td><td class="num">' +
               money(it.rate) +
               '</td><td class="num">' +
+              money(it.discount || 0) +
+              '</td><td class="num">' +
               money(it.taxAmount || 0) +
               '</td><td class="num">' +
               money(it.total) +
@@ -1183,41 +1203,313 @@ function printTransaction(e) {
         '</tbody></table>'
       : '<p>' + esc(e.note) + '</p>') +
     '<div style="margin-top:12px;text-align:right">' +
+    '<div>Discount: <b>' +
+    money(e.discountTotal || 0) +
+    '</b></div>' +
+    '<div>GST / Tax: <b>' +
+    money(e.taxTotal || 0) +
+    '</b></div>' +
     '<div>Total Amount: <b>' +
     money(e.amount) +
     '</b></div>' +
-    '<div>Paid / Received: <b>' +
+    '<div>Amount Paid: <b>' +
     money(e.receivedAmount ?? (e.channel === 'Credit' ? 0 : e.amount)) +
     '</b></div>' +
     '<div>Balance Due: <b>' +
     money(e.balanceDue ?? 0) +
+    '</b></div>' +
+    '<div>Payment Method: <b>' +
+    esc(e.paymentType || e.channel || 'Cash') +
     '</b></div></div>' +
-    (e.terms ? '<div style="margin-top:16px;font-size:12px"><b>Terms:</b> ' + esc(e.terms) + '</div>' : '');
+    (e.terms || state.invoiceTerms
+      ? '<div style="margin-top:14px;font-size:12px"><b>Terms &amp; Conditions:</b> ' +
+        esc(e.terms || state.invoiceTerms) +
+        '</div>'
+      : '') +
+    '<div style="margin-top:16px;text-align:center;font-weight:700">' +
+    esc(state.invoiceThankYou || 'Thank you for shopping with Bismillah Mobiles!') +
+    '</div>';
 
   if (typeof window.print === 'function') window.print();
 }
 
-async function shareTransaction(e) {
-  const party = state.parties.find((p) => p.id === e.party)?.name || 'Walk-in / Cash';
-  const text =
-    `${state.shop}\n` +
-    `${e.type} #${e.invoiceNo || e.id.slice(0, 8).toUpperCase()}\n` +
-    `Date: ${shortDate(e.date)}\n` +
-    `Party: ${party}\n` +
-    `Total: ${money(e.amount)}\n` +
-    `Balance Due: ${money(e.balanceDue || 0)}\n` +
-    (e.note ? `Details: ${e.note}` : '');
+function getEntryCustomerPhone(e) {
+  const party = state.parties.find((p) => p.id === e.party);
+  return String(e.customerPhone || party?.phone || '').trim();
+}
 
-  if (navigator.share) {
-    try {
-      await navigator.share({ title: `${state.shop} - ${e.type}`, text });
-      return;
-    } catch {}
+function formatWhatsAppDigits(rawPhone) {
+  const digits = String(rawPhone || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return '91' + digits;
+  if (digits.length === 11 && digits.startsWith('0')) return '91' + digits.slice(1);
+  return digits;
+}
+
+function buildInvoiceShareText(e) {
+  const party = state.parties.find((p) => p.id === e.party);
+  const invNo = e.invoiceNo || e.id.slice(0, 8).toUpperCase();
+  const paid = e.receivedAmount ?? (e.channel === 'Credit' ? 0 : e.amount);
+  const bal = e.balanceDue ?? 0;
+  return (
+    `${state.shop}\n` +
+    `Invoice #${invNo} (${shortDate(e.date)})\n` +
+    `Customer: ${party?.name || 'Walk-in / Cash'}\n` +
+    `Total: ${money(e.amount)} | Paid: ${money(paid)} | Balance Due: ${money(bal)}\n` +
+    `${state.invoiceThankYou || 'Thank you for shopping with Bismillah Mobiles!'}`
+  );
+}
+
+function buildWhatsAppChatUrl(e) {
+  const digits = formatWhatsAppDigits(getEntryCustomerPhone(e));
+  if (!digits) return '';
+  return `https://wa.me/${digits}?text=${encodeURIComponent(buildInvoiceShareText(e))}`;
+}
+
+function openCustomerWhatsAppChat(e) {
+  const url = buildWhatsAppChatUrl(e);
+  if (!url) {
+    alert('No customer mobile number is saved for this invoice. Add a phone number to open WhatsApp chat.');
+    return false;
   }
-  download(
-    `receipt-${e.invoiceNo || e.id.slice(0, 8)}.txt`,
-    text,
-    'text/plain;charset=utf-8'
+  if (typeof window.open === 'function') {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+  return true;
+}
+
+async function fetchInvoicePdfBlob(entryId) {
+  const res = await fetch('/api/invoices/' + encodeURIComponent(entryId) + '/pdf?download=1', {
+    credentials: 'same-origin',
+  });
+  if (res.status === 401 && typeof window.onAuthExpired === 'function') {
+    window.onAuthExpired();
+  }
+  if (!res.ok) {
+    throw new Error('Could not generate PDF invoice.');
+  }
+  return res.blob();
+}
+
+async function downloadInvoicePdf(e) {
+  const invNo = (e.invoiceNo || e.id.slice(0, 8).toUpperCase()).replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const blob = await fetchInvoicePdfBlob(e.id);
+  download(`Invoice-${invNo}.pdf`, blob, 'application/pdf');
+}
+
+async function shareInvoiceViaWhatsApp(e) {
+  const invNo = e.invoiceNo || e.id.slice(0, 8).toUpperCase();
+  const safeNo = invNo.replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const filename = `Invoice-${safeNo}.pdf`;
+  const text = buildInvoiceShareText(e);
+
+  const blob = await fetchInvoicePdfBlob(e.id);
+  if (typeof File === 'function' && typeof navigator !== 'undefined' && navigator.canShare) {
+    try {
+      const file = new File([blob], filename, { type: 'application/pdf' });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: `${state.shop} - Invoice ${invNo}`,
+          text,
+        });
+        return { method: 'native-file-share' };
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') return { method: 'cancelled' };
+    }
+  }
+
+  // Fallback for desktop / browsers without PDF file share: download PDF and open WhatsApp chat
+  download(filename, blob, 'application/pdf');
+  const chatUrl = buildWhatsAppChatUrl(e);
+  if (chatUrl && typeof window.open === 'function') {
+    window.open(chatUrl, '_blank', 'noopener,noreferrer');
+    return { method: 'download-and-chat', chatUrl };
+  }
+  alert('PDF downloaded. No customer mobile number is saved, so please attach the PDF manually in WhatsApp.');
+  return { method: 'download-only' };
+}
+
+function previewInvoiceModal(e) {
+  const party = state.parties.find((p) => p.id === e.party);
+  const custPhone = getEntryCustomerPhone(e);
+  const invNo = e.invoiceNo || e.id.slice(0, 8).toUpperCase();
+  const items = Array.isArray(e.items) && e.items.length ? e.items : [];
+  const paid = e.receivedAmount ?? (e.channel === 'Credit' ? 0 : e.amount);
+  const bal = e.balanceDue ?? 0;
+
+  openForm(
+    'Invoice Preview · #' + esc(invNo),
+    '<div style="border:1px solid #dce4ee;border-radius:10px;padding:12px;background:#fff;font-size:13px">' +
+      '<div class="line" style="align-items:flex-start">' +
+      '<div><b style="font-size:15px">' +
+      esc(state.shop) +
+      '</b>' +
+      (state.shopAddress ? '<div class="muted">' + esc(state.shopAddress) + '</div>' : '') +
+      (state.phone ? '<div class="muted">Phone: ' + esc(state.phone) + '</div>' : '') +
+      (state.websiteUrl ? '<div style="color:var(--blue)">' + esc(state.websiteUrl) + '</div>' : '') +
+      '</div>' +
+      '<div style="text-align:right"><b>' +
+      esc(invNo) +
+      '</b><div class="muted">' +
+      esc(shortDate(e.date)) +
+      '</div></div></div>' +
+      '<hr style="border:0;border-top:1px solid #eef2f6;margin:10px 0">' +
+      '<div><b>Customer:</b> ' +
+      esc(party?.name || 'Walk-in / Cash') +
+      (custPhone ? ' (' + esc(custPhone) + ')' : '') +
+      '</div>' +
+      '<div style="margin-top:8px">' +
+      (items.length
+        ? items
+            .map(
+              (it) =>
+                '<div class="line" style="padding:4px 0;border-bottom:1px solid #f4f7fb"><span>' +
+                esc(it.name) +
+                ' × ' +
+                it.qty +
+                (it.serialNumbers?.length
+                  ? '<br><small class="muted">IMEI/SN: ' + esc(it.serialNumbers.join(', ')) + '</small>'
+                  : '') +
+                '</span><b>' +
+                money(it.total) +
+                '</b></div>'
+            )
+            .join('')
+        : '<div class="muted">' + esc(e.note || e.type) + '</div>') +
+      '</div>' +
+      '<div style="margin-top:10px;text-align:right">' +
+      '<div>Subtotal: ' +
+      money(e.subtotal ?? e.amount) +
+      ' · Discount: ' +
+      money(e.discountTotal || 0) +
+      ' · GST: ' +
+      money(e.taxTotal || 0) +
+      '</div>' +
+      '<div style="font-size:15px;margin-top:4px"><b>Total: ' +
+      money(e.amount) +
+      '</b></div>' +
+      '<div>Paid: <span class="green">' +
+      money(paid) +
+      '</span> · Balance: <span class="' +
+      (bal > 0 ? 'danger' : 'green') +
+      '">' +
+      money(bal) +
+      '</span></div>' +
+      '<div class="muted">Payment: ' +
+      esc(e.paymentType || e.channel || 'Cash') +
+      '</div></div>' +
+      (e.terms || state.invoiceTerms
+        ? '<div class="muted" style="margin-top:8px;font-size:11.5px"><b>Terms:</b> ' +
+          esc(e.terms || state.invoiceTerms) +
+          '</div>'
+        : '') +
+      '<div style="margin-top:8px;text-align:center;color:var(--blue);font-weight:600">' +
+      esc(state.invoiceThankYou || 'Thank you for shopping with Bismillah Mobiles!') +
+      '</div></div>' +
+      '<div class="btn-row" style="margin-bottom:0">' +
+      '<button type="button" class="primary" id="pvDlPdfBtn">Download PDF</button>' +
+      '<button type="button" style="background:#169c51;color:#fff;border-color:transparent" id="pvWaShareBtn">Share via WhatsApp</button>' +
+      '<button type="button" id="pvPrintBtn">Print Invoice</button>' +
+      '</div>',
+    null,
+    { infoOnly: true }
+  );
+
+  document.getElementById('pvDlPdfBtn').onclick = () =>
+    downloadInvoicePdf(e).catch((err) => alert(err.message));
+  document.getElementById('pvWaShareBtn').onclick = () =>
+    shareInvoiceViaWhatsApp(e).catch((err) => alert(err.message));
+  document.getElementById('pvPrintBtn').onclick = () => printTransaction(e);
+}
+
+function openSaleSuccessPopup(e) {
+  const party = state.parties.find((p) => p.id === e.party);
+  const custName = party?.name || 'Walk-in / Cash';
+  const custPhone = getEntryCustomerPhone(e);
+  const invNo = e.invoiceNo || e.id.slice(0, 8).toUpperCase();
+
+  openForm(
+    'Sale Successful',
+    '<div style="text-align:center;margin-bottom:12px">' +
+      '<div style="display:inline-flex;align-items:center;justify-content:center;width:46px;height:46px;border-radius:50%;background:#e2f6ef;color:#0c9b6e;font-size:22px;font-weight:800">✓</div>' +
+      '<div style="margin-top:6px;font-weight:700;font-size:16px">Invoice #' +
+      esc(invNo) +
+      '</div>' +
+      '</div>' +
+      '<div class="card" style="margin-bottom:12px">' +
+      '<div class="line"><span>Customer</span><b>' +
+      esc(custName) +
+      '</b></div>' +
+      (custPhone
+        ? '<div class="line" style="margin-top:6px"><span>Mobile</span><b>' +
+          esc(custPhone) +
+          '</b></div>'
+        : '') +
+      '<div class="line" style="margin-top:6px"><span>Total Amount</span><b style="font-size:16px">' +
+      money(e.amount) +
+      '</b></div>' +
+      '<div class="line" style="margin-top:6px"><span>Paid / Balance Due</span><b>' +
+      money(e.receivedAmount ?? 0) +
+      ' / <span class="' +
+      ((e.balanceDue ?? 0) > 0 ? 'danger' : 'green') +
+      '">' +
+      money(e.balanceDue ?? 0) +
+      '</span></b></div>' +
+      '</div>' +
+      '<div class="btn-row" style="flex-direction:column;gap:8px;margin:0">' +
+      '<button type="button" id="ssPreviewBtn" style="width:100%">Preview Invoice</button>' +
+      '<button type="button" id="ssPdfBtn" class="primary" style="width:100%">Download PDF</button>' +
+      '<button type="button" id="ssWaBtn" style="width:100%;background:#169c51;color:#fff;border-color:transparent">Share via WhatsApp</button>' +
+      (custPhone
+        ? '<button type="button" id="ssChatBtn" style="width:100%">Open Customer Chat</button>'
+        : '') +
+      '<button type="button" id="ssPrintBtn" style="width:100%">Print Invoice</button>' +
+      '</div>',
+    null,
+    { infoOnly: true }
+  );
+
+  // Replace default Close label with Done
+  const closeBtn = document.querySelector('#modalActions button');
+  if (closeBtn) closeBtn.textContent = 'Done';
+
+  document.getElementById('ssPreviewBtn').onclick = () => previewInvoiceModal(e);
+  document.getElementById('ssPdfBtn').onclick = () =>
+    downloadInvoicePdf(e).catch((err) => alert(err.message));
+  document.getElementById('ssWaBtn').onclick = () =>
+    shareInvoiceViaWhatsApp(e).catch((err) => alert(err.message));
+  const chatBtn = document.getElementById('ssChatBtn');
+  if (chatBtn) chatBtn.onclick = () => openCustomerWhatsAppChat(e);
+  document.getElementById('ssPrintBtn').onclick = () => printTransaction(e);
+}
+
+async function shareTransaction(e) {
+  openSheet(
+    'Share Invoice · #' + (e.invoiceNo || e.id.slice(0, 8).toUpperCase()),
+    '<button type="button" class="list-row" id="shWaPdf">Share PDF via WhatsApp</button>' +
+      '<button type="button" class="list-row" id="shWaChat">Open Customer Chat (WhatsApp)</button>' +
+      '<button type="button" class="list-row" id="shDlPdf">Download PDF Invoice</button>' +
+      '<button type="button" class="list-row" id="shPreview">Preview Invoice</button>',
+    () => {
+      document.getElementById('shWaPdf').onclick = () => {
+        closeSheet();
+        shareInvoiceViaWhatsApp(e).catch((err) => alert(err.message));
+      };
+      document.getElementById('shWaChat').onclick = () => {
+        closeSheet();
+        openCustomerWhatsAppChat(e);
+      };
+      document.getElementById('shDlPdf').onclick = () => {
+        closeSheet();
+        downloadInvoicePdf(e).catch((err) => alert(err.message));
+      };
+      document.getElementById('shPreview').onclick = () => {
+        closeSheet();
+        previewInvoiceModal(e);
+      };
+    }
   );
 }
 

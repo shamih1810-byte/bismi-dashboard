@@ -396,16 +396,35 @@ function openTxMenuSheet(entry) {
   );
   openSheet(
     entry.type + ' #' + (entry.invoiceNo || entry.id.slice(0, 8).toUpperCase()),
-    '<button type="button" class="list-row" id="txMenuEdit">Edit transaction</button>' +
+    '<button type="button" class="list-row" id="txMenuPreview">Preview Invoice</button>' +
+      '<button type="button" class="list-row" id="txMenuPdf">Download PDF</button>' +
+      '<button type="button" class="list-row" id="txMenuWa">Share via WhatsApp</button>' +
+      '<button type="button" class="list-row" id="txMenuWaChat">Open Customer Chat</button>' +
+      '<button type="button" class="list-row" id="txMenuPrint">Print Invoice</button>' +
+      '<button type="button" class="list-row" id="txMenuEdit">Edit transaction</button>' +
       (isOrder
         ? '<button type="button" class="list-row" id="txMenuConvert">' +
           (entry.type === 'Sale Order' ? 'Convert to Sale' : 'Convert to Purchase') +
           '</button>'
         : '') +
-      '<button type="button" class="list-row" id="txMenuPrint">Print invoice / receipt</button>' +
-      '<button type="button" class="list-row" id="txMenuShare">Share receipt</button>' +
       '<button type="button" class="list-row danger" id="txMenuDelete">Delete transaction</button>',
     () => {
+      document.getElementById('txMenuPreview').onclick = () => {
+        closeSheet();
+        previewInvoiceModal(entry);
+      };
+      document.getElementById('txMenuPdf').onclick = () => {
+        closeSheet();
+        downloadInvoicePdf(entry).catch((err) => alert(err.message));
+      };
+      document.getElementById('txMenuWa').onclick = () => {
+        closeSheet();
+        shareInvoiceViaWhatsApp(entry).catch((err) => alert(err.message));
+      };
+      document.getElementById('txMenuWaChat').onclick = () => {
+        closeSheet();
+        openCustomerWhatsAppChat(entry);
+      };
       document.getElementById('txMenuEdit').onclick = () => {
         closeSheet();
         if (isBill) {
@@ -435,10 +454,6 @@ function openTxMenuSheet(entry) {
       document.getElementById('txMenuPrint').onclick = () => {
         closeSheet();
         printTransaction(entry);
-      };
-      document.getElementById('txMenuShare').onclick = () => {
-        closeSheet();
-        shareTransaction(entry);
       };
       document.getElementById('txMenuDelete').onclick = async () => {
         closeSheet();
@@ -1298,21 +1313,30 @@ function render() {
     setHeader('back', 'Settings');
     panel.innerHTML =
       '<div class="card" style="margin:12px">' +
-      '<div class="line"><span>Company Name</span><b>' +
+      '<div class="line"><span>Shop Name</span><b>' +
       esc(state.shop) +
+      '</b></div>' +
+      '<div class="line" style="margin-top:8px"><span>Shop Address</span><b>' +
+      esc(state.shopAddress || 'Not set') +
+      '</b></div>' +
+      '<div class="line" style="margin-top:8px"><span>Contact Number</span><b>' +
+      esc(state.phone || 'Not set') +
       '</b></div>' +
       '<div class="line" style="margin-top:8px"><span>Company Email</span><b>' +
       esc(state.email || 'Not set') +
       '</b></div>' +
-      '<div class="line" style="margin-top:8px"><span>Phone</span><b>' +
-      esc(state.phone || 'Not set') +
+      '<div class="line" style="margin-top:8px"><span>Website URL</span><b>' +
+      esc(state.websiteUrl || 'Not set') +
+      '</b></div>' +
+      '<div class="line" style="margin-top:8px"><span>GSTIN</span><b>' +
+      esc(state.gstin || 'Not set') +
       '</b></div>' +
       '<div class="line" style="margin-top:8px"><span>Currency</span><b>Indian rupee (₹)</b></div>' +
       '<div class="line" style="margin-top:8px"><span>Owner Account</span><b>' +
       esc(authState.username) +
       '</b></div>' +
       '<div class="btn-row">' +
-      btn('Company settings', 'company', 'primary') +
+      btn('Invoice & Shop Settings', 'company', 'primary') +
       btn('Item & Billing fields', 'billingSettings') +
       btn('Backup / Restore', 'Backup/Restore') +
       btn('Sign out', 'logout') +
@@ -1870,24 +1894,43 @@ async function act(a) {
   if (a.startsWith('Add ') || ['Take Payment', 'Pay Party'].includes(a)) {
     return transaction(a.replace(/^Add /, ''));
   }
-  if (a === 'company') {
+  if (a === 'company' || a === 'invoiceSettings') {
     return openForm(
-      'Company settings',
-      input('Company name', 'shop', state.shop, 'required') +
-        input('Company email (optional)', 'email', state.email, 'type="email"') +
-        input('Company phone (optional)', 'phone', state.phone, 'type="tel"'),
+      'Invoice & Shop Settings',
+      input('Shop name', 'shop', state.shop, 'required') +
+        '<label>Shop address<textarea name="shopAddress" rows="2">' +
+        esc(state.shopAddress || '') +
+        '</textarea></label>' +
+        input('Shop contact number', 'phone', state.phone || '', 'type="tel"') +
+        input('Company email (optional)', 'email', state.email || '', 'type="email"') +
+        input('Official website URL (optional)', 'websiteUrl', state.websiteUrl || '', 'type="url"') +
+        input('GSTIN (optional)', 'gstin', state.gstin || '') +
+        '<label>Default Terms &amp; Conditions<textarea name="invoiceTerms" rows="2">' +
+        esc(state.invoiceTerms || '') +
+        '</textarea></label>' +
+        input(
+          'Thank-you message',
+          'invoiceThankYou',
+          state.invoiceThankYou || 'Thank you for shopping with Bismillah Mobiles!'
+        ),
       async (d) => {
-        if (!d.shop.trim()) throw Error('Enter the company name.');
+        if (!d.shop.trim()) throw Error('Enter the shop name.');
         const res = await api('/api/settings', {
           method: 'PUT',
           body: JSON.stringify({
             shop: d.shop.trim(),
-            email: d.email.trim(),
-            phone: d.phone.trim(),
+            shopAddress: (d.shopAddress || '').trim(),
+            phone: (d.phone || '').trim(),
+            email: (d.email || '').trim(),
+            websiteUrl: (d.websiteUrl || '').trim(),
+            gstin: (d.gstin || '').trim(),
+            invoiceTerms: (d.invoiceTerms || '').trim(),
+            invoiceThankYou: (d.invoiceThankYou || '').trim(),
           }),
         });
         if (res) state = res;
-      }
+      },
+      { btnClass: 'primary', saveLabel: 'Save Settings' }
     );
   }
   if (a === 'backup') {

@@ -288,12 +288,19 @@ function openSerializedUnitModal(existing = null) {
   const scanBtn = document.getElementById('scanSerImei1Btn');
   if (scanBtn && typeof openScannerModal === 'function') {
     scanBtn.onclick = () => {
-      const cur = document.getElementById('serImei1Input')?.value || '';
+      const captured = {
+        ...(existing || {}),
+        ...(typeof form !== 'undefined' && form ? Object.fromEntries(new FormData(form)) : {}),
+      };
+      const cur = document.getElementById('serImei1Input')?.value || captured.imei1 || '';
       openScannerModal({
         mode: 'imei',
         initialValue: cur,
         onCode: (codeStr) => {
-          openSerializedUnitModal({ ...(existing || {}), imei1: codeStr });
+          openSerializedUnitModal({ ...captured, imei1: codeStr });
+        },
+        onCancel: () => {
+          openSerializedUnitModal(captured);
         },
       });
     };

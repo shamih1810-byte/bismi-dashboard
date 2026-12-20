@@ -43,22 +43,20 @@ function homeTab(s) {
 }
 
 function page(s) {
-  query = '';
-  filter = '';
   if (s === 'Items') {
     backTarget = homeTab(screen) ? screen : 'Parties';
-    go('items');
+    go('items', { resetSearch: true });
     return;
   }
   if (s === 'All Parties') {
     backTarget = homeTab(screen) ? screen : 'Parties';
-    go('All Parties');
+    go('All Parties', { resetSearch: true });
     return;
   }
   if (!homeTab(s)) {
     backTarget = homeTab(screen) ? screen : 'Parties';
   }
-  go(s);
+  go(s, { resetSearch: true });
 }
 
 function lastPartyDate(p) {
@@ -448,7 +446,7 @@ function confirmDeleteProduct(p) {
         page('Items');
       }
     },
-    { btnClass: 'red', saveLabel: 'Delete' }
+    { btnClass: 'red', saveLabel: 'Delete', trackUnsaved: false }
   );
 }
 
@@ -725,13 +723,31 @@ function renderDrawerContent() {
 }
 
 function menu() {
+  if (typeof openDrawerNav === 'function') {
+    openDrawerNav();
+    return;
+  }
   renderDrawerContent();
   if (!drawer.open) drawer.showModal();
 }
 
 drawer.onclick = (e) => {
-  if (e.target === drawer && e.clientX > drawer.getBoundingClientRect().right) drawer.close();
+  if (e.target === drawer && e.clientX > drawer.getBoundingClientRect().right) {
+    if (typeof closeDrawerNav === 'function') closeDrawerNav();
+    else drawer.close();
+  }
 };
+if (typeof drawer !== 'undefined' && drawer && typeof drawer.addEventListener === 'function') {
+  drawer.addEventListener('cancel', (e) => {
+    e.preventDefault();
+    if (typeof closeDrawerNav === 'function') closeDrawerNav();
+    else drawer.close();
+  });
+  drawer.addEventListener('close', () => {
+    if (typeof drawerProgrammaticClose !== 'undefined' && drawerProgrammaticClose) return;
+    if (typeof removeOverlayToken === 'function') removeOverlayToken('drawer');
+  });
+}
 
 function renderLogin() {
   document.body.classList.add('pale');
@@ -2043,7 +2059,10 @@ async function act(a) {
     return;
   }
 
-  if (drawer.open) drawer.close();
+  if (drawer.open) {
+    if (typeof closeDrawerNav === 'function') closeDrawerNav({ silentHistory: true });
+    else drawer.close();
+  }
 
   if (a.startsWith('ext:')) {
     const serviceName = a.slice(4);
@@ -2060,48 +2079,16 @@ async function act(a) {
 
   if (a === 'menu') return menu();
   if (a === 'goBack') {
-    if (screen === 'addLineItem') {
-      const isP = draftBill && ['Purchase', 'Purchase Order', 'Debit Note'].includes(draftBill.type);
-      go(isP ? 'purchaseForm' : 'saleForm');
+    if (typeof handleBackAction === 'function') {
+      handleBackAction();
       return;
     }
-    if (screen === 'saleForm' || screen === 'purchaseForm') {
-      const dest =
-        draftBill?.returnScreen && !['saleForm', 'purchaseForm', 'addLineItem'].includes(draftBill.returnScreen)
-          ? draftBill.returnScreen
-          : 'Parties';
-      draftBill = null;
-      go(dest);
-      return;
-    }
-    if (screen === 'reportDetail') {
-      go('Reports');
-      return;
-    }
-    if (screen === 'importItems') {
-    setHeader('back', 'Import Items');
-    panel.innerHTML =
-      typeof renderImportItemsView === 'function'
-        ? renderImportItemsView()
-        : '<div class="empty">Import module unavailable.</div>';
-    if (typeof bindImportItemsEvents === 'function') bindImportItemsEvents();
-    return;
-  }
-
-  if (screen === 'detail') {
-      go(backTarget === 'homeItems' ? 'homeItems' : 'items');
-      return;
-    }
-    if (screen === 'party') {
-      go(backTarget === 'All Parties' ? 'All Parties' : 'Parties');
-      return;
-    }
-    go(backTarget && homeTab(backTarget) ? backTarget : 'Parties');
+    go(backTarget && homeTab(backTarget) ? backTarget : 'Parties', { fromBack: true });
     return;
   }
   if (a === 'Parties' || a === 'Transactions' || a === 'homeItems') {
     backTarget = a;
-    go(a);
+    go(a, a === 'Parties' ? { clearStack: true } : {});
     return;
   }
   if (a === 'PartiesGet') {
@@ -2229,6 +2216,7 @@ async function act(a) {
     authState = { checked: true, authenticated: false, username: '' };
     state = emptyStoreState();
     if (typeof resetImportState === 'function') resetImportState();
+    if (typeof resetNavigationHistory === 'function') resetNavigationHistory();
     dataState = { status: 'idle', error: '' };
     loginError = '';
     render();
@@ -2482,13 +2470,14 @@ async function act(a) {
 }
 
 function edit(old, defaultKind = 'Product') {
+  const isExisting = Boolean(old && old.id);
   const p = old || {};
   const kindVal = p.kind || defaultKind;
   const number = 'type="number" min="0" step="0.01" required';
   let photo = p.photo || '';
 
   openForm(
-    old ? 'Edit Item' : kindVal === 'Service' ? 'New Service' : 'New Item',
+    isExisting ? 'Edit Item' : kindVal === 'Service' ? 'New Service' : 'New Item',
     opt(
       'Item type',
       'kind',
@@ -2605,18 +2594,19 @@ function edit(old, defaultKind = 'Product') {
         photo,
         sale: Number(d.sale),
         cost: Number(d.cost),
-        qty: old ? p.qty : Number(d.qty),
+        qty: isExisting ? p.qty : Number(d.qty),
       };
-      const url = old ? '/api/products/' + encodeURIComponent(p.id) : '/api/products';
-      const method = old ? 'PUT' : 'POST';
+      const url = isExisting ? '/api/products/' + encodeURIComponent(p.id) : '/api/products';
+      const method = isExisting ? 'PUT' : 'POST';
       const res = await api(url, { method, body: JSON.stringify(payload) });
       if (res && res.state) state = res.state;
-      if (!old) {
+      if (!isExisting) {
         query = '';
         itemTab = d.kind === 'Service' ? 'SERVICE' : 'PRODUCT';
         if (screen !== 'homeItems') screen = 'items';
       }
-    }
+    },
+    { trackUnsaved: true }
   );
 
   if (form.elements.warrantyType) form.elements.warrantyType.value = p.warrantyType || 'Manufacturer';
@@ -2647,11 +2637,26 @@ function edit(old, defaultKind = 'Product') {
   if (scBtn && typeof openScannerModal === 'function') {
     scBtn.onclick = () => {
       const inp = document.getElementById('editProdCodeInp');
+      const captured = {
+        ...p,
+        ...(typeof form !== 'undefined' && form ? Object.fromEntries(new FormData(form)) : {}),
+        extraBarcodes: form?.elements?.extraBarcodes
+          ? form.elements.extraBarcodes.value
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : p.extraBarcodes || [],
+        warrantyApplicable: Boolean(document.getElementById('prodWarChk')?.checked),
+        photo,
+      };
       openScannerModal({
         mode: 'fill',
         initialValue: inp?.value || '',
         onCode: (codeStr) => {
-          edit({ ...p, code: codeStr }, kindVal);
+          edit({ ...captured, code: codeStr }, captured.kind || kindVal);
+        },
+        onCancel: () => {
+          edit(captured, captured.kind || kindVal);
         },
       });
     };
@@ -2816,6 +2821,7 @@ document.addEventListener('focusin', (e) => {
 window.onAuthExpired = () => {
   authState = { checked: true, authenticated: false, username: '' };
   state = emptyStoreState();
+  if (typeof resetNavigationHistory === 'function') resetNavigationHistory();
   dataState = { status: 'idle', error: '' };
   render();
 };
@@ -2846,6 +2852,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 async function boot() {
+  if (typeof initBrowserHistory === 'function') initBrowserHistory();
   render();
   try {
     const me = await api('/api/auth/me');
@@ -2863,6 +2870,7 @@ async function boot() {
     authState = { checked: true, authenticated: false, username: '' };
     state = emptyStoreState();
     if (typeof resetImportState === 'function') resetImportState();
+    if (typeof resetNavigationHistory === 'function') resetNavigationHistory();
     dataState = { status: 'idle', error: '' };
     loginError = err.message || 'Could not connect to server.';
   }

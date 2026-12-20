@@ -119,7 +119,7 @@ let query = '';
 let txQuery = '';
 let txFilterTypes = [];
 let itemTab = 'PRODUCT';
-let itemStockFilter = 'all'; // 'all' | 'pos' | 'zero' | 'neg'
+let itemStockFilter = 'all'; // 'all' | 'pos' | 'zero' | 'neg' | 'archived'
 let itemCategoryFilter = '';
 let partyFilter = { receivable: false, payable: false, groups: [] };
 let partySort = 'recent'; // 'recent' | 'name' | 'balance'
@@ -134,6 +134,16 @@ let drawerExpanded = {
   'Cash & Bank': false,
   'Backup/Restore': false,
 };
+
+let navStack = [];
+let navPushedDepth = 0;
+let navIgnorePop = 0;
+let navPopAttached = false;
+let overlayHistory = [];
+let modalState = { trackUnsaved: false, initialSig: '', onBack: null, submitting: false };
+let modalOpenSeq = 0;
+let modalProgrammaticClose = false;
+let confirmOpen = false;
 
 const product = () => state.products.find((p) => p.id === selected);
 const stat = (label, val) => '<div><small>' + label + '</small>' + val + '</div>';
@@ -298,51 +308,344 @@ function input(label, fieldKey, value = '', attrs = '') {
   );
 }
 
+function pushHistoryToken(meta = {}) {
+  if (typeof window === 'undefined' || !window.history || typeof window.history.pushState !== 'function') {
+    return false;
+  }
+  navPushedDepth += 1;
+  try {
+    window.history.pushState({ bmNav: true, bmDepth: navPushedDepth, ...meta }, '');
+  } catch {}
+  return true;
+}
+
+function syncHistoryBack(steps = 1) {
+  const n = Math.min(steps, navPushedDepth);
+  if (n <= 0) return;
+  if (typeof window === 'undefined' || !window.history || typeof window.history.back !== 'function') {
+    navPushedDepth = Math.max(0, navPushedDepth - n);
+    return;
+  }
+  navPushedDepth = Math.max(0, navPushedDepth - n);
+  navIgnorePop += 1;
+  try {
+    if (n === 1 || typeof window.history.go !== 'function') {
+      window.history.back();
+    } else {
+      window.history.go(-n);
+    }
+  } catch {
+    navIgnorePop = Math.max(0, navIgnorePop - 1);
+  }
+}
+
+function captureNavSnapshot() {
+  return {
+    screen,
+    backTarget,
+    partyId,
+    selected,
+    reportKey,
+    itemTab,
+    itemStockFilter,
+    itemCategoryFilter,
+    query,
+    filter,
+    txQuery,
+    txFilterTypes: [...txFilterTypes],
+    partyFilter: {
+      receivable: Boolean(partyFilter?.receivable),
+      payable: Boolean(partyFilter?.payable),
+      groups: [...(partyFilter?.groups || [])],
+    },
+    partySort,
+    scrollY: typeof window !== 'undefined' ? Number(window.scrollY || 0) : 0,
+  };
+}
+
+function restoreNavSnapshot(snap) {
+  if (!snap) return;
+  screen = snap.screen || 'Parties';
+  backTarget = snap.backTarget || 'Parties';
+  partyId = snap.partyId ?? '';
+  selected = snap.selected ?? '';
+  reportKey = snap.reportKey ?? '';
+  itemTab = snap.itemTab || 'PRODUCT';
+  itemStockFilter = snap.itemStockFilter || 'all';
+  itemCategoryFilter = snap.itemCategoryFilter || '';
+  query = snap.query ?? '';
+  filter = snap.filter ?? '';
+  txQuery = snap.txQuery ?? '';
+  txFilterTypes = Array.isArray(snap.txFilterTypes) ? [...snap.txFilterTypes] : [];
+  partyFilter = snap.partyFilter
+    ? {
+        receivable: Boolean(snap.partyFilter.receivable),
+        payable: Boolean(snap.partyFilter.payable),
+        groups: [...(snap.partyFilter.groups || [])],
+      }
+    : { receivable: false, payable: false, groups: [] };
+  partySort = snap.partySort || 'recent';
+
+  if (typeof document !== 'undefined' && document.body?.classList) {
+    document.body.classList.remove('kbd-open');
+  }
+  render();
+  const y = Number(snap.scrollY || 0);
+  if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => window.scrollTo(0, y));
+    } else {
+      window.scrollTo(0, y);
+    }
+  }
+}
+
+function resetNavigationHistory() {
+  navStack = [];
+  overlayHistory = [];
+  if (navPushedDepth > 0) {
+    syncHistoryBack(navPushedDepth);
+  }
+}
+
+function serializeCurrentFormData() {
+  try {
+    if (typeof FormData !== 'function' || !form) return '';
+    return JSON.stringify([...new FormData(form).entries()]);
+  } catch {
+    return '';
+  }
+}
+
+function snapshotModalForm() {
+  modalState.initialSig = serializeCurrentFormData();
+}
+
+function isModalFormDirty() {
+  if (!modalState.trackUnsaved || !modal?.open) return false;
+  return serializeCurrentFormData() !== modalState.initialSig;
+}
+
+function openConfirmDialog({
+  title = 'Discard unsaved changes?',
+  message = 'You have unsaved changes that will be lost if you go back.',
+  keepLabel = 'Continue Editing',
+  discardLabel = 'Discard Changes',
+} = {}) {
+  const dlg = typeof document !== 'undefined' ? document.getElementById('confirmDialog') : null;
+  const fEl = typeof document !== 'undefined' ? document.getElementById('confirmFields') : null;
+  const aEl = typeof document !== 'undefined' ? document.getElementById('confirmActions') : null;
+  if (!dlg || !fEl || !aEl || typeof dlg.showModal !== 'function') {
+    return Promise.resolve(typeof confirm === 'function' ? Boolean(confirm(message)) : true);
+  }
+
+  return new Promise((resolve) => {
+    confirmOpen = true;
+    fEl.innerHTML =
+      '<h2 style="margin:0 0 8px">' +
+      esc(title) +
+      '</h2>' +
+      '<p class="muted" style="margin:0;font-size:14px;line-height:1.45">' +
+      esc(message) +
+      '</p>';
+    aEl.innerHTML =
+      '<button type="button" id="confirmKeepBtn">' +
+      esc(keepLabel) +
+      '</button>' +
+      '<button type="button" class="red" id="confirmDiscardBtn">' +
+      esc(discardLabel) +
+      '</button>';
+
+    const finish = (discard) => {
+      confirmOpen = false;
+      try {
+        if (dlg.open) dlg.close();
+      } catch {}
+      resolve(Boolean(discard));
+    };
+
+    const keepBtn = document.getElementById('confirmKeepBtn');
+    const discBtn = document.getElementById('confirmDiscardBtn');
+    if (keepBtn) keepBtn.onclick = () => finish(false);
+    if (discBtn) discBtn.onclick = () => finish(true);
+    if (typeof dlg.addEventListener === 'function') {
+      dlg.addEventListener(
+        'cancel',
+        (ev) => {
+          ev.preventDefault();
+          finish(false);
+        },
+        { once: true }
+      );
+    }
+    if (!dlg.open) dlg.showModal();
+  });
+}
+
+function removeOverlayToken(kind, { silentHistory = false, fromPopState = false } = {}) {
+  const idx = overlayHistory.lastIndexOf(kind);
+  if (idx >= 0) {
+    overlayHistory.splice(idx, 1);
+    if (!fromPopState && !silentHistory) {
+      syncHistoryBack(1);
+    }
+  }
+}
+
+function closeModalNow(opts = {}) {
+  if (typeof window !== 'undefined' && typeof window.activeScannerStop === 'function') {
+    try {
+      window.activeScannerStop();
+    } catch {}
+  }
+  modalState = { trackUnsaved: false, initialSig: '', onBack: null, submitting: false };
+  modalProgrammaticClose = true;
+  try {
+    if (modal?.open && typeof modal.close === 'function') modal.close();
+  } finally {
+    modalProgrammaticClose = false;
+  }
+  removeOverlayToken('modal', opts);
+}
+
+async function requestCloseModal(opts = {}) {
+  if (!modal?.open) return true;
+  if (modalState.trackUnsaved && isModalFormDirty()) {
+    const discard = await openConfirmDialog({
+      title: 'Discard unsaved changes?',
+      message: 'You have unsaved form details. Do you want to continue editing or discard changes?',
+    });
+    if (!discard) {
+      if (opts.fromPopState) pushHistoryToken({ kind: 'modal' });
+      return false;
+    }
+  }
+  const onBackFn = !opts.afterSave ? modalState.onBack : null;
+  if (typeof onBackFn === 'function') {
+    modalState.trackUnsaved = false;
+    modalState.onBack = null;
+    if (opts.fromPopState && !overlayHistory.includes('modal')) {
+      overlayHistory.push('modal');
+      pushHistoryToken({ kind: 'modal' });
+    }
+    onBackFn();
+    return true;
+  }
+  closeModalNow(opts);
+  return true;
+}
+
+if (typeof modal !== 'undefined' && modal && typeof modal.addEventListener === 'function') {
+  modal.addEventListener('cancel', (e) => {
+    e.preventDefault();
+    requestCloseModal();
+  });
+  modal.addEventListener('close', () => {
+    if (modalProgrammaticClose) return;
+    if (typeof window !== 'undefined' && typeof window.activeScannerStop === 'function') {
+      try {
+        window.activeScannerStop();
+      } catch {}
+    }
+    modalState = { trackUnsaved: false, initialSig: '', onBack: null, submitting: false };
+    removeOverlayToken('modal');
+  });
+}
+
 function openForm(titleText, html, save, opts = {}) {
+  closeSheet({ silentHistory: true });
+  if (typeof drawer !== 'undefined' && drawer?.open) {
+    closeDrawerNav({ silentHistory: true });
+  }
+
   fields.innerHTML = '<h2>' + titleText + '</h2>' + html;
   const actionsEl = document.getElementById('modalActions');
   if (opts.infoOnly) {
     actionsEl.innerHTML =
-      '<button type="button" class="primary" onclick="modal.close()">Close</button>';
+      '<button type="button" class="primary" id="modalCloseBtn">' +
+      esc(opts.closeLabel || 'Close') +
+      '</button>';
   } else {
     actionsEl.innerHTML =
-      '<button type="button" onclick="modal.close()">Cancel</button>' +
+      '<button type="button" id="modalCancelBtn">' +
+      esc(opts.cancelLabel || 'Cancel') +
+      '</button>' +
       '<button class="' +
       (opts.btnClass || 'red') +
       '" id="modalSave">' +
       esc(opts.saveLabel || 'Save') +
       '</button>';
   }
+  const cBtn = document.getElementById('modalCloseBtn') || document.getElementById('modalCancelBtn');
+  if (cBtn) cBtn.onclick = () => requestCloseModal();
+
   const activeSave = document.getElementById('modalSave');
   if (activeSave) activeSave.disabled = false;
+
+  const alreadyOpen = Boolean(modal?.open);
+  modalOpenSeq += 1;
+  modalState = {
+    trackUnsaved: !opts.infoOnly && Boolean(save) && opts.trackUnsaved !== false,
+    initialSig: '',
+    onBack: typeof opts.onBack === 'function' ? opts.onBack : null,
+    submitting: false,
+  };
+
   form.onsubmit = async (e) => {
     e.preventDefault();
     if (opts.infoOnly || !save) {
-      modal.close();
+      requestCloseModal({ afterSave: true });
       return;
     }
+    if (modalState.submitting) return;
+    modalState.submitting = true;
+    const seqBefore = modalOpenSeq;
     if (activeSave) activeSave.disabled = true;
     try {
       await save(Object.fromEntries(new FormData(form)));
-      modal.close();
+      if (modalOpenSeq === seqBefore) {
+        closeModalNow();
+      }
       render();
     } catch (err) {
       alert(err.message || 'Could not save.');
     } finally {
+      modalState.submitting = false;
       if (activeSave) activeSave.disabled = false;
     }
   };
-  modal.showModal();
+
+  if (!alreadyOpen && typeof modal?.showModal === 'function') {
+    modal.showModal();
+  }
+  if (!overlayHistory.includes('modal')) {
+    overlayHistory.push('modal');
+    pushHistoryToken({ kind: 'modal' });
+  }
+  snapshotModalForm();
+  if (typeof queueMicrotask === 'function') {
+    queueMicrotask(() => {
+      if (modal?.open) snapshotModalForm();
+    });
+  }
 }
 
-function closeSheet() {
+function closeSheet(opts = {}) {
   const host = document.getElementById('sheetHost');
+  const hadSheet = Boolean(host && host.innerHTML);
   if (host) host.innerHTML = '';
+  if (hadSheet) {
+    removeOverlayToken('sheet', opts);
+  }
 }
 
 function openSheet(titleText, bodyHtml, onMount) {
   const host = document.getElementById('sheetHost');
   if (!host) return;
+  if (typeof drawer !== 'undefined' && drawer?.open) {
+    closeDrawerNav({ silentHistory: true });
+  }
+  const alreadyOpen = Boolean(host.innerHTML);
   host.innerHTML =
     '<div class="sheet-backdrop" id="sheetBackdrop">' +
     '<div class="sheet-panel" role="dialog" aria-modal="true" aria-label="' +
@@ -358,13 +661,43 @@ function openSheet(titleText, bodyHtml, onMount) {
 
   const backdrop = document.getElementById('sheetBackdrop');
   const closeBtn = document.getElementById('sheetCloseBtn');
-  if (closeBtn) closeBtn.onclick = closeSheet;
+  if (closeBtn) closeBtn.onclick = () => closeSheet();
   if (backdrop) {
     backdrop.onclick = (e) => {
       if (e.target === backdrop) closeSheet();
     };
   }
+  if (!alreadyOpen && !overlayHistory.includes('sheet')) {
+    overlayHistory.push('sheet');
+    pushHistoryToken({ kind: 'sheet' });
+  }
   if (typeof onMount === 'function') onMount(host);
+}
+
+let drawerProgrammaticClose = false;
+function openDrawerNav() {
+  closeSheet({ silentHistory: true });
+  if (typeof renderDrawerContent === 'function') renderDrawerContent();
+  if (typeof drawer !== 'undefined' && drawer && !drawer.open && typeof drawer.showModal === 'function') {
+    drawer.showModal();
+  }
+  if (!overlayHistory.includes('drawer')) {
+    overlayHistory.push('drawer');
+    pushHistoryToken({ kind: 'drawer' });
+  }
+}
+
+function closeDrawerNav(opts = {}) {
+  const wasOpen = Boolean(typeof drawer !== 'undefined' && drawer?.open);
+  drawerProgrammaticClose = true;
+  try {
+    if (wasOpen && typeof drawer.close === 'function') drawer.close();
+  } finally {
+    drawerProgrammaticClose = false;
+  }
+  if (wasOpen || overlayHistory.includes('drawer')) {
+    removeOverlayToken('drawer', opts);
+  }
 }
 
 async function api(url, options = {}) {
@@ -395,9 +728,219 @@ async function api(url, options = {}) {
   return data;
 }
 
-function go(s) {
+function go(s, opts = {}) {
+  if (typeof document !== 'undefined' && document.body?.classList) {
+    document.body.classList.remove('kbd-open');
+  }
+  closeSheet({ silentHistory: true });
+  if (typeof drawer !== 'undefined' && drawer?.open) {
+    closeDrawerNav({ silentHistory: true });
+  }
+
+  const authed = typeof authState !== 'undefined' && authState?.authenticated;
+  if (authed && !opts.fromBack && !opts.replace) {
+    const isSwitchingHomeTabs =
+      ['Transactions', 'homeItems'].includes(s) &&
+      ['Transactions', 'homeItems'].includes(screen) &&
+      navStack.length === 1 &&
+      navStack[0]?.screen === 'Parties';
+
+    if (s === 'Parties' && opts.clearStack) {
+      resetNavigationHistory();
+    } else if (!isSwitchingHomeTabs) {
+      const sameCurrent =
+        screen === s &&
+        !opts.forcePush &&
+        ((s !== 'detail' && s !== 'party' && s !== 'reportDetail') || false);
+      if (!sameCurrent) {
+        const snap = captureNavSnapshot();
+        const top = navStack[navStack.length - 1];
+        const duplicateTop =
+          top &&
+          top.screen === snap.screen &&
+          top.selected === snap.selected &&
+          top.partyId === snap.partyId &&
+          top.reportKey === snap.reportKey;
+        if (!duplicateTop) {
+          navStack.push(snap);
+          if (navStack.length > 50) navStack.shift();
+          pushHistoryToken({ kind: 'screen', screen: s });
+        }
+      }
+    }
+  }
+
+  if (opts.resetSearch) {
+    query = '';
+    filter = '';
+  }
+
   screen = s;
   render();
+  if (!opts.fromBack && typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+    window.scrollTo(0, 0);
+  }
+}
+
+function popToScreen(targetScreen, fallbackScreen = 'Transactions') {
+  closeSheet({ silentHistory: true });
+  let popSteps = 0;
+  let foundSnap = null;
+  while (navStack.length > 0) {
+    const cand = navStack.pop();
+    popSteps += 1;
+    if (cand.screen === targetScreen) {
+      foundSnap = cand;
+      break;
+    }
+  }
+  if (foundSnap) {
+    syncHistoryBack(popSteps);
+    restoreNavSnapshot(foundSnap);
+    return;
+  }
+  syncHistoryBack(popSteps);
+  go(fallbackScreen, { fromBack: true });
+}
+
+function fallbackBackScreen() {
+  if (screen === 'addLineItem') {
+    const isP =
+      typeof draftBill !== 'undefined' &&
+      draftBill &&
+      ['Purchase', 'Purchase Order', 'Debit Note'].includes(draftBill.type);
+    return isP ? 'purchaseForm' : 'saleForm';
+  }
+  if (screen === 'saleForm' || screen === 'purchaseForm') {
+    return typeof draftBill !== 'undefined' &&
+      draftBill?.returnScreen &&
+      !['saleForm', 'purchaseForm', 'addLineItem'].includes(draftBill.returnScreen)
+      ? draftBill.returnScreen
+      : 'Transactions';
+  }
+  if (screen === 'reportDetail') return 'Reports';
+  if (screen === 'detail') return backTarget === 'homeItems' ? 'homeItems' : 'items';
+  if (screen === 'party') return backTarget === 'All Parties' ? 'All Parties' : 'Parties';
+  if (screen !== 'Parties') return 'Parties';
+  return null;
+}
+
+async function handleBackAction({ fromPopState = false } = {}) {
+  // 1. Active confirmation popup
+  if (confirmOpen) {
+    const keepBtn = typeof document !== 'undefined' ? document.getElementById('confirmKeepBtn') : null;
+    if (keepBtn && typeof keepBtn.click === 'function') keepBtn.click();
+    if (fromPopState) pushHistoryToken({ kind: 'confirm' });
+    return true;
+  }
+
+  // 2. Active bottom sheet / menu / filter popup
+  const sheetBackdrop =
+    typeof document !== 'undefined' ? document.getElementById('sheetBackdrop') : null;
+  if (sheetBackdrop) {
+    closeSheet({ fromPopState });
+    return true;
+  }
+
+  // 3. Active modal dialog or Barcode Scanner
+  if (typeof modal !== 'undefined' && modal?.open) {
+    await requestCloseModal({ fromPopState });
+    return true;
+  }
+
+  // 4. Active navigation drawer
+  if (typeof drawer !== 'undefined' && drawer?.open) {
+    closeDrawerNav({ fromPopState });
+    return true;
+  }
+
+  // 5. Unsaved full-page form protection
+  if (screen === 'importItems' && typeof importState !== 'undefined' && importState) {
+    if (importState.step === 'importing') {
+      if (fromPopState) pushHistoryToken({ kind: 'screen', screen });
+      return true;
+    }
+    if (importState.step === 'map' || importState.step === 'preview') {
+      const discard = await openConfirmDialog({
+        title: 'Discard import setup?',
+        message: 'Your uploaded file and column mapping have not been imported yet.',
+      });
+      if (!discard) {
+        if (fromPopState) pushHistoryToken({ kind: 'screen', screen });
+        return false;
+      }
+      if (typeof resetImportState === 'function') resetImportState();
+    }
+  }
+
+  if (
+    (screen === 'saleForm' || screen === 'purchaseForm') &&
+    typeof isDraftBillDirty === 'function' &&
+    isDraftBillDirty()
+  ) {
+    const discard = await openConfirmDialog({
+      title: 'Discard unsaved bill?',
+      message: 'You have unsaved changes in this transaction. Continue editing or discard?',
+    });
+    if (!discard) {
+      if (fromPopState) pushHistoryToken({ kind: 'screen', screen });
+      return false;
+    }
+    if (typeof draftBill !== 'undefined') draftBill = null;
+  } else if (screen === 'saleForm' || screen === 'purchaseForm') {
+    if (typeof draftBill !== 'undefined') draftBill = null;
+  }
+
+  if (screen === 'addLineItem' && typeof isDraftLineDirty === 'function' && isDraftLineDirty()) {
+    const discard = await openConfirmDialog({
+      title: 'Discard unsaved item?',
+      message: 'Changes to this line item are not added to the bill yet.',
+    });
+    if (!discard) {
+      if (fromPopState) pushHistoryToken({ kind: 'screen', screen });
+      return false;
+    }
+    if (typeof draftLine !== 'undefined') draftLine = null;
+  } else if (screen === 'addLineItem') {
+    if (typeof draftLine !== 'undefined') draftLine = null;
+  }
+
+  // 6. Navigate back through history stack or deterministic fallback
+  if (navStack.length > 0) {
+    const prev = navStack.pop();
+    if (!fromPopState) syncHistoryBack(1);
+    restoreNavSnapshot(prev);
+    return true;
+  }
+
+  const fallback = fallbackBackScreen();
+  if (fallback) {
+    if (!fromPopState) syncHistoryBack(1);
+    go(fallback, { fromBack: true });
+    return true;
+  }
+
+  return false;
+}
+
+function initBrowserHistory() {
+  if (typeof window === 'undefined') return;
+  if (!navPopAttached && typeof window.addEventListener === 'function') {
+    navPopAttached = true;
+    if (window.history && typeof window.history.replaceState === 'function') {
+      try {
+        window.history.replaceState({ bmNav: true, bmDepth: 0, screen: 'Parties' }, '');
+      } catch {}
+    }
+    window.addEventListener('popstate', () => {
+      if (navIgnorePop > 0) {
+        navIgnorePop -= 1;
+        return;
+      }
+      navPushedDepth = Math.max(0, navPushedDepth - 1);
+      handleBackAction({ fromPopState: true });
+    });
+  }
 }
 
 function adjustStock() {
@@ -433,7 +976,7 @@ function adjustStock() {
   const scanBtn = document.getElementById('adjScanProdBtn');
   if (scanBtn && typeof openScannerModal === 'function') {
     scanBtn.onclick = () => {
-      modal.close();
+      const prevId = selected;
       openScannerModal({
         mode: 'lookup',
         onResult: (_c, lookup) => {
@@ -443,6 +986,10 @@ function adjustStock() {
           } else {
             throw new Error('No product matched that barcode.');
           }
+        },
+        onCancel: () => {
+          selected = prevId;
+          adjustStock();
         },
       });
     };

@@ -52,7 +52,8 @@
     .topbar-title.upper{text-transform:uppercase;font-size:15.5px;letter-spacing:.25px}
     .icon-btn{width:38px;height:38px;padding:0;border:0;background:transparent;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;color:#273445;flex-shrink:0}
     .icon-btn:hover{background:#f2f6fb}
-    .icon-btn svg{width:21px;height:21px;display:block}
+    .icon-btn svg{width:21px;height:21px;display:block;pointer-events:none}
+    .mini-ico svg,.filter-btn svg,.square-btn svg{pointer-events:none}
     .logo-pill{background:var(--blue);color:#fff;width:32px;height:32px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:13px;flex-shrink:0}
 
     /* Main Shell */
@@ -175,7 +176,8 @@
     .picker-item:hover{background:#f2f8ff}
 
     /* Rounded Animated Bottom Sheet */
-    .sheet-backdrop{position:fixed;inset:0;background:rgba(16,28,44,.52);z-index:40;display:flex;align-items:flex-end;justify-content:center;animation:fadeIn .18s ease}
+    #sheetHost{position:relative;z-index:40}
+    .sheet-backdrop{position:fixed;inset:0;background:rgba(16,28,44,.52);z-index:40;display:flex;align-items:flex-end;justify-content:center;pointer-events:auto;animation:fadeIn .18s ease}
     .sheet-panel{width:min(100%,560px);max-height:85dvh;overflow-y:auto;background:#fff;border-radius:20px 20px 0 0;padding:16px 18px calc(18px + env(safe-area-inset-bottom));box-shadow:0 -8px 28px rgba(0,0,0,.18);animation:sheetUp .22s cubic-bezier(.2,.8,.2,1)}
     .sheet-head{display:flex;align-items:center;justify-content:space-between;padding-bottom:10px;border-bottom:1px solid var(--line);margin-bottom:12px}
     .sheet-head h3{margin:0;font-size:16.5px;font-weight:700}
@@ -257,6 +259,7 @@
 
     /* Dialogs, Tables, Login */
     dialog#modal{width:min(480px,94vw);border:0;border-radius:16px;padding:20px;color:var(--ink);max-height:88dvh;overflow-y:auto}
+    dialog#confirmDialog{width:min(400px,92vw);border:0;border-radius:16px;padding:18px;color:var(--ink);box-shadow:0 12px 32px rgba(0,0,0,.22)}
     dialog::backdrop{background:rgba(16,36,56,.48)}
     h2{margin:0 0 14px;font-size:18.5px}
     .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
@@ -327,6 +330,10 @@
         <button class="red" id="modalSave">Save</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="confirmDialog">
+    <div id="confirmFields"></div>
+    <div class="actions" id="confirmActions"></div>
   </dialog>
   <script src="/vendor/zxing.min.js"></script>
   <script src="/vendor/jsbarcode.min.js"></script>

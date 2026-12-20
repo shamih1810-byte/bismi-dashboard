@@ -210,6 +210,8 @@ function openScannerModal(opts = {}) {
     {
       saveLabel: mode === 'sale' || mode === 'purchase' ? 'Add to Bill' : mode === 'imei' ? 'Use Code' : 'Lookup',
       btnClass: 'primary',
+      trackUnsaved: false,
+      onBack: typeof opts.onCancel === 'function' ? () => opts.onCancel() : null,
     }
   );
 
@@ -225,6 +227,9 @@ function openScannerModal(opts = {}) {
   const stopCamera = () => {
     scanLoopActive = false;
     torchOn = false;
+    if (typeof window !== 'undefined' && window.activeScannerStop === stopCamera) {
+      window.activeScannerStop = null;
+    }
     if (zxReader) {
       try {
         zxReader.reset();
@@ -242,7 +247,21 @@ function openScannerModal(opts = {}) {
     const wrap = document.getElementById('scVideoWrap');
     if (wrap) wrap.hidden = true;
   };
-  modal.addEventListener('close', stopCamera, { once: true });
+  if (typeof window !== 'undefined') window.activeScannerStop = stopCamera;
+  if (modal && typeof modal.addEventListener === 'function') {
+    modal.addEventListener('close', stopCamera, { once: true });
+  }
+
+  const finishScannerAndRun = async (fn) => {
+    stopCamera();
+    const seqBefore = typeof modalOpenSeq === 'number' ? modalOpenSeq : 0;
+    await fn();
+    if (typeof modalOpenSeq === 'number' && modalOpenSeq === seqBefore && typeof closeModalNow === 'function') {
+      closeModalNow();
+    } else if (typeof modalOpenSeq !== 'number' && modal?.open && typeof modal.close === 'function') {
+      modal.close();
+    }
+  };
 
   const renderUnknownOffer = (codeStr) => {
     if (!resultBox) return;
@@ -258,13 +277,13 @@ function openScannerModal(opts = {}) {
     const cBtn = document.getElementById('scCreateNewProdBtn');
     if (cBtn) {
       cBtn.onclick = () => {
-        stopCamera();
-        modal.close();
-        if (typeof opts.onCreateProduct === 'function') {
-          opts.onCreateProduct(codeStr);
-        } else {
-          edit({ code: codeStr });
-        }
+        finishScannerAndRun(() => {
+          if (typeof opts.onCreateProduct === 'function') {
+            opts.onCreateProduct(codeStr);
+          } else {
+            edit({ code: codeStr });
+          }
+        });
       };
     }
   };
@@ -329,25 +348,29 @@ function openScannerModal(opts = {}) {
     document.querySelectorAll('[data-sc-prod]').forEach((b) => {
       b.onclick = async () => {
         const prod = state.products.find((x) => x.id === b.dataset.scProd);
-        stopCamera();
-        modal.close();
-        if (typeof opts.onResult === 'function') {
-          await opts.onResult(prod?.code || manualInput.value.trim(), { found: true, product: prod, serializedUnit: null }, true);
-        } else if (prod) {
-          selected = prod.id;
-          go('detail');
-        }
+        await finishScannerAndRun(async () => {
+          if (typeof opts.onResult === 'function') {
+            await opts.onResult(
+              prod?.code || manualInput.value.trim(),
+              { found: true, product: prod, serializedUnit: null },
+              true
+            );
+          } else if (prod) {
+            selected = prod.id;
+            go('detail');
+          }
+        });
       };
     });
     document.querySelectorAll('[data-sc-ser]').forEach((b) => {
       b.onclick = async () => {
         const codeStr = b.dataset.scSer;
         const lookup = await lookupBarcodeInStore(codeStr);
-        stopCamera();
-        modal.close();
-        if (typeof opts.onResult === 'function') {
-          await opts.onResult(codeStr, lookup, true);
-        }
+        await finishScannerAndRun(async () => {
+          if (typeof opts.onResult === 'function') {
+            await opts.onResult(codeStr, lookup, true);
+          }
+        });
       };
     });
   };
@@ -365,9 +388,9 @@ function openScannerModal(opts = {}) {
     if (stBanner) stBanner.textContent = 'Scanned: ' + codeStr;
 
     if (mode === 'fill' || mode === 'imei') {
-      stopCamera();
-      modal.close();
-      if (typeof opts.onCode === 'function') opts.onCode(codeStr);
+      await finishScannerAndRun(() => {
+        if (typeof opts.onCode === 'function') opts.onCode(codeStr);
+      });
       return;
     }
 
@@ -377,14 +400,14 @@ function openScannerModal(opts = {}) {
       stopCamera();
       return;
     }
-    stopCamera();
-    modal.close();
-    if (typeof opts.onResult === 'function') {
-      await opts.onResult(codeStr, lookup, true);
-    } else if (lookup.product) {
-      selected = lookup.product.id;
-      go('detail');
-    }
+    await finishScannerAndRun(async () => {
+      if (typeof opts.onResult === 'function') {
+        await opts.onResult(codeStr, lookup, true);
+      } else if (lookup.product) {
+        selected = lookup.product.id;
+        go('detail');
+      }
+    });
   };
 
   if (manualInput) {

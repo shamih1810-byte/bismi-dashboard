@@ -216,8 +216,63 @@ function calcDraftTotals(bill) {
   };
 }
 
+let draftBillInitialSig = '';
+let draftLineInitialSig = '';
+
+function billDraftSignature(bill) {
+  if (!bill) return '';
+  return JSON.stringify({
+    type: bill.type || '',
+    mode: bill.mode || '',
+    date: bill.date || '',
+    party: bill.party || '',
+    phone: bill.phone || '',
+    customerAddress: bill.customerAddress || '',
+    customerGstin: bill.customerGstin || '',
+    items: bill.items || [],
+    discountTotal: Number(bill.discountTotal || 0),
+    receivedAmount: Number(bill.receivedAmount || 0),
+    payments: bill.payments || [],
+    stateOfSupply: bill.stateOfSupply || '',
+    note: bill.note || '',
+    attachments: (bill.attachments || []).map((a) => a.name || ''),
+  });
+}
+
+function isDraftBillDirty() {
+  if (!draftBill) return false;
+  return billDraftSignature(draftBill) !== draftBillInitialSig;
+}
+
+function lineDraftSignature(line) {
+  if (!line) return '';
+  return JSON.stringify({
+    productId: line.productId || '',
+    name: line.name || '',
+    searchText: line.searchText || '',
+    qty: Number(line.qty || 1),
+    unit: line.unit || 'Piece',
+    rate: Number(line.rate || 0),
+    taxMode: line.taxMode || '',
+    taxRate: Number(line.taxRate || 0),
+    discount: Number(line.discount || 0),
+    description: line.description || '',
+    serialNumbers: line.serialNumbers || [],
+    batch: line.batch || '',
+    mrp: Number(line.mrp || 0),
+    quality: line.quality || '',
+    barcode: line.barcode || '',
+  });
+}
+
+function isDraftLineDirty() {
+  if (!draftLine) return false;
+  return lineDraftSignature(draftLine) !== draftLineInitialSig;
+}
+
 function startSaleOrPurchasePage(type = 'Sale', existingEntry = null) {
   draftBill = newBillDraft(type, existingEntry);
+  draftBillInitialSig = billDraftSignature(draftBill);
   const isPurchase = ['Purchase', 'Purchase Order', 'Debit Note'].includes(type);
   go(isPurchase ? 'purchaseForm' : 'saleForm');
 }
@@ -274,6 +329,7 @@ function startAddLineItem(editIndex = -1, preselectedProduct = null) {
       barcode: '',
     };
   }
+  draftLineInitialSig = lineDraftSignature(draftLine);
   go('addLineItem');
 }
 
@@ -316,7 +372,6 @@ function openFieldConfigModal() {
   const invBtn = document.getElementById('openInvSetFromFields');
   if (invBtn) {
     invBtn.onclick = () => {
-      modal.close();
       act('invoiceSettings');
     };
   }
@@ -881,6 +936,7 @@ function bindSalePurchaseEvents(isPurchase) {
       if (res && res.state) state = res.state;
       if (saveAndNew) {
         draftBill = newBillDraft(bill.type);
+        draftBillInitialSig = billDraftSignature(draftBill);
         render();
       } else {
         const savedEntry = res?.entry || null;
@@ -889,7 +945,12 @@ function bindSalePurchaseEvents(isPurchase) {
           ? bill.returnScreen
           : 'Transactions';
         draftBill = null;
-        go(dest);
+        draftBillInitialSig = '';
+        if (typeof popToScreen === 'function') {
+          popToScreen(dest, dest);
+        } else {
+          go(dest);
+        }
         if (wasSale && savedEntry) {
           openSaleSuccessPopup(savedEntry);
         }
@@ -1315,7 +1376,13 @@ function bindAddLineEvents(isPurchase) {
       startAddLineItem(-1);
     } else {
       draftLine = null;
-      go(isPurchase ? 'purchaseForm' : 'saleForm');
+      draftLineInitialSig = '';
+      const targetForm = isPurchase ? 'purchaseForm' : 'saleForm';
+      if (typeof popToScreen === 'function') {
+        popToScreen(targetForm, targetForm);
+      } else {
+        go(targetForm);
+      }
     }
   };
 
@@ -1639,7 +1706,7 @@ async function shareInvoiceViaWhatsApp(e) {
   return { method: 'download-manual-attach', filename };
 }
 
-function previewInvoiceModal(e) {
+function previewInvoiceModal(e, opts = {}) {
   prepareInvoicePdfFile(e).catch(() => {});
   const party = state.parties.find((p) => p.id === e.party);
   const custPhone = getEntryCustomerPhone(e);
@@ -1757,7 +1824,11 @@ function previewInvoiceModal(e) {
       '<button type="button" id="pvPrintBtn">Print Invoice</button>' +
       '</div>',
     null,
-    { infoOnly: true }
+    {
+      infoOnly: true,
+      closeLabel: typeof opts.onBack === 'function' ? 'Back' : 'Close',
+      onBack: typeof opts.onBack === 'function' ? opts.onBack : null,
+    }
   );
 
   document.getElementById('pvDlPdfBtn').onclick = () =>
@@ -1810,14 +1881,15 @@ function openSaleSuccessPopup(e) {
       '<button type="button" id="ssPrintBtn" style="width:100%">Print Invoice</button>' +
       '</div>',
     null,
-    { infoOnly: true }
+    { infoOnly: true, closeLabel: 'Done' }
   );
 
   // Replace default Close label with Done
   const closeBtn = document.querySelector('#modalActions button');
   if (closeBtn) closeBtn.textContent = 'Done';
 
-  document.getElementById('ssPreviewBtn').onclick = () => previewInvoiceModal(e);
+  document.getElementById('ssPreviewBtn').onclick = () =>
+    previewInvoiceModal(e, { onBack: () => openSaleSuccessPopup(e) });
   document.getElementById('ssPdfBtn').onclick = () =>
     downloadInvoicePdf(e).catch((err) => alert(err.message));
   document.getElementById('ssWaBtn').onclick = () =>

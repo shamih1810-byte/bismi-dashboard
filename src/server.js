@@ -10,6 +10,7 @@ import {
   adjustProductStock,
   createOrUpdateParty,
   createOrUpdateProduct,
+  deleteOrArchiveProduct,
   deleteTransaction,
   exportBackup,
   generateUniqueBarcode,
@@ -18,6 +19,7 @@ import {
   lookupBarcode,
   recordTransaction,
   restoreBackup,
+  restoreProduct,
   updateSettings,
   updateTransaction,
 } from './store-service.js';
@@ -32,6 +34,12 @@ import {
   updateWarrantyRecord,
 } from './warranty-service.js';
 import { generateAdvancedReports } from './reports-service.js';
+import {
+  analyzeInventoryImport,
+  executeInventoryImport,
+  generateImportTemplateBuffer,
+  parseSpreadsheetUpload,
+} from './import-service.js';
 import { generateInvoicePdfBuffer, sanitizeInvoiceFilename } from './pdf-invoice.js';
 import {
   generateBusinessReportPdfBuffer,
@@ -48,7 +56,7 @@ export function createApp({ db, config }) {
   const auth = createAuthHelpers(db, config);
 
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -165,6 +173,99 @@ export function createApp({ db, config }) {
       const product = await adjustProductStock(db, req.params.id, req.body || {});
       const state = await getStoreState(db);
       res.json({ product, state });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/products/:id', async (req, res, next) => {
+    try {
+      const result = await deleteOrArchiveProduct(db, req.params.id);
+      const state = await getStoreState(db);
+      res.json({ ...result, state });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/products/:id/restore', async (req, res, next) => {
+    try {
+      const result = await restoreProduct(db, req.params.id);
+      const state = await getStoreState(db);
+      res.json({ ...result, state });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/products/import/template', async (_req, res, next) => {
+    try {
+      const buf = await generateImportTemplateBuffer();
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="Bismillah-Mobiles-Item-Import-Template.xlsx"'
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buf);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/products/import/parse', async (req, res, next) => {
+    try {
+      const parsed = parseSpreadsheetUpload(req.body || {});
+      res.json(parsed);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/products/import/preview', async (req, res, next) => {
+    try {
+      const body = req.body || {};
+      let rows = body.rows;
+      let mapping = body.mapping;
+      if (!Array.isArray(rows) && body.fileBase64) {
+        const parsed = parseSpreadsheetUpload(body);
+        rows = parsed.rows;
+        if (!mapping) mapping = parsed.detectedMapping;
+      }
+      const preview = await analyzeInventoryImport(db, {
+        rows,
+        mapping,
+        mode: body.mode || 'skip',
+      });
+      res.json(preview);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/products/import/commit', async (req, res, next) => {
+    try {
+      const body = req.body || {};
+      let rows = body.rows;
+      let mapping = body.mapping;
+      if (!Array.isArray(rows) && body.fileBase64) {
+        const parsed = parseSpreadsheetUpload(body);
+        rows = parsed.rows;
+        if (!mapping) mapping = parsed.detectedMapping;
+      }
+      const result = await executeInventoryImport(db, {
+        rows,
+        mapping,
+        mode: body.mode || 'skip',
+        confirmOverwrite: Boolean(body.confirmOverwrite),
+        fileName: String(body.fileName || 'inventory-import'),
+        actor: config.ownerUsername || 'owner',
+      });
+      const state = await getStoreState(db);
+      res.status(201).json({ ...result, state });
     } catch (err) {
       next(err);
     }

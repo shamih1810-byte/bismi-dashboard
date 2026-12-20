@@ -389,18 +389,20 @@ export async function generateAdvancedReports(db, storeState, query = {}) {
   for (const ps of prodSalesMap.values()) {
     if (ps.productId) soldQtyByProdId.set(ps.productId, ps.qty);
   }
-  const currentStock = products.map((p) => ({
-    id: p.id,
-    name: p.name,
-    code: p.code,
-    category: p.category,
-    qty: Number(p.qty || 0),
-    cost: Number(p.cost || 0),
-    sale: Number(p.sale || 0),
-    stockValue: round2(Number(p.qty || 0) * Number(p.cost || 0)),
-    lowThreshold: Number(p.lowStockThreshold ?? 3),
-    soldInPeriod: soldQtyByProdId.get(p.id) || 0,
-  }));
+  const currentStock = products
+    .filter((p) => !p.archived)
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      code: p.code,
+      category: p.category,
+      qty: Number(p.qty || 0),
+      cost: Number(p.cost || 0),
+      sale: Number(p.sale || 0),
+      stockValue: round2(Number(p.qty || 0) * Number(p.cost || 0)),
+      lowThreshold: Number(p.lowStockThreshold ?? 3),
+      soldInPeriod: soldQtyByProdId.get(p.id) || 0,
+    }));
   const lowStockProducts = currentStock.filter((p) => p.qty > 0 && p.qty <= p.lowThreshold);
   const outOfStockProducts = currentStock.filter((p) => p.qty === 0);
   const negativeStockWarnings = currentStock.filter((p) => p.qty < 0);

@@ -521,10 +521,430 @@ test('migration 006 preserves all pre-006 store records cleanly', async () => {
     `INSERT INTO products (id, name, code, sale, cost, qty) VALUES ('pr-old', 'Legacy USB', 'USB1', 100, 40, 8)`
   );
   const applied = await runMigrations(migDb);
-  assert.deepEqual(applied, ['006_barcode_warranty_reports.sql']);
+  assert.deepEqual(applied, ['006_barcode_warranty_reports.sql', '007_product_archiving.sql']);
   const pCheck = await migDb.query('SELECT * FROM products WHERE id = $1', ['pr-old']);
   assert.equal(pCheck.rows[0].name, 'Legacy USB');
   assert.equal(Number(pCheck.rows[0].qty), 8);
   assert.equal(Boolean(pCheck.rows[0].warranty_applicable), false);
+  assert.equal(Boolean(pCheck.rows[0].archived), false);
   await migDb.close();
+});
+
+test('product safe delete, archiving, restoration, and report/warranty preservation (API + DB)', async () => {
+  const unauthDel = await fetch(`${baseUrl}/api/products/nonexistent`, { method: 'DELETE' });
+  assert.equal(unauthDel.status, 401);
+  const unauthRest = await fetch(`${baseUrl}/api/products/nonexistent/restore`, { method: 'POST' });
+  assert.equal(unauthRest.status, 401);
+
+  const cookie = await loginCookie();
+
+  // 1. Unused zero-stock item should permanently delete
+  const tmpRes = await fetch(`${baseUrl}/api/products`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      name: 'Unused Zero Item',
+      code: 'UZI-001',
+      sale: 199,
+      cost: 99,
+      qty: 0,
+      unit: 'Piece',
+    }),
+  });
+  assert.equal(tmpRes.status, 201);
+  const tmpProd = (await tmpRes.json()).product;
+
+  const permDelRes = await fetch(`${baseUrl}/api/products/${encodeURIComponent(tmpProd.id)}`, {
+    method: 'DELETE',
+    headers: { Cookie: cookie },
+  });
+  assert.equal(permDelRes.status, 200);
+  const permDelData = await permDelRes.json();
+  assert.equal(permDelData.action, 'deleted');
+
+  const tmpDbCheck = await db.query('SELECT id FROM products WHERE id = $1', [tmpProd.id]);
+  assert.equal(tmpDbCheck.rows.length, 0);
+
+  // 2. Product with stock & sale & warranty must archive safely without losing history
+  const prodRes = await fetch(`${baseUrl}/api/products`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      name: 'Neckband Pro Max',
+      code: 'NBP-900',
+      category: 'Audio',
+      sale: 1180,
+      cost: 600,
+      qty: 5,
+      unit: 'Piece',
+      basis: 'With tax',
+      taxRate: 18,
+      warrantyApplicable: true,
+      warrantyType: 'Shop Warranty',
+      warrantyDuration: 6,
+      warrantyUnit: 'Months',
+    }),
+  });
+  assert.equal(prodRes.status, 201);
+  const prod = (await prodRes.json()).product;
+
+  const custRes = await fetch(`${baseUrl}/api/parties`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ name: 'Archive Test Buyer', phone: '9876500112', group: 'Retail' }),
+  });
+  assert.equal(custRes.status, 201);
+  const cust = (await custRes.json()).party;
+
+  const saleRes = await fetch(`${baseUrl}/api/transactions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      type: 'Sale',
+      date: '2026-12-19',
+      party: cust.id,
+      paymentMethod: 'Cash',
+      receivedAmount: 1180,
+      items: [
+        {
+          productId: prod.id,
+          name: prod.name,
+          qty: 2,
+          unit: 'Piece',
+          rate: 590,
+          taxMode: 'With Tax',
+          taxRate: 18,
+          discount: 0,
+        },
+      ],
+    }),
+  });
+  assert.equal(saleRes.status, 201);
+  const saleData = await saleRes.json();
+
+  const beforeRepRes = await fetch(
+    `${baseUrl}/api/reports/advanced?preset=custom&from=2026-12-19&to=2026-12-19`,
+    { headers: { Cookie: cookie } }
+  );
+  assert.equal(beforeRepRes.status, 200);
+  const beforeRep = await beforeRepRes.json();
+
+  const beforeWarRes = await fetch(`${baseUrl}/api/warranties`, {
+    headers: { Cookie: cookie },
+  });
+  assert.equal(beforeWarRes.status, 200);
+  const beforeWars = (await beforeWarRes.json()).warranties || [];
+  assert.ok(beforeWars.some((w) => w.productId === prod.id && w.entryId === saleData.entry.id));
+
+  // Delete should archive instead of permanently erasing
+  const archRes = await fetch(`${baseUrl}/api/products/${encodeURIComponent(prod.id)}`, {
+    method: 'DELETE',
+    headers: { Cookie: cookie },
+  });
+  assert.equal(archRes.status, 200);
+  const archData = await archRes.json();
+  assert.equal(archData.action, 'archived');
+  assert.equal(archData.product.archived, true);
+  assert.equal(Number(archData.product.qty), 3); // Stock never auto-erased
+
+  // Archived item cannot be used in new Sales, Purchases, or Stock Adjustments
+  const blockedSale = await fetch(`${baseUrl}/api/transactions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      type: 'Sale',
+      date: '2026-12-19',
+      party: cust.id,
+      paymentMethod: 'Cash',
+      receivedAmount: 590,
+      items: [{ productId: prod.id, name: prod.name, qty: 1, rate: 590, taxRate: 18 }],
+    }),
+  });
+  assert.equal(blockedSale.status, 400);
+
+  const blockedPurch = await fetch(`${baseUrl}/api/transactions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      type: 'Purchase',
+      date: '2026-12-19',
+      party: cust.id,
+      paymentMethod: 'Cash',
+      receivedAmount: 600,
+      items: [{ productId: prod.id, name: prod.name, qty: 1, rate: 600, taxRate: 0 }],
+    }),
+  });
+  assert.equal(blockedPurch.status, 400);
+
+  const blockedAdj = await fetch(`${baseUrl}/api/products/${encodeURIComponent(prod.id)}/adjust`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ adjustmentType: 'Add', quantity: 1, reason: 'Blocked test' }),
+  });
+  assert.equal(blockedAdj.status, 400);
+
+  // Reports and warranties remain preserved after archiving
+  const afterRepRes = await fetch(
+    `${baseUrl}/api/reports/advanced?preset=custom&from=2026-12-19&to=2026-12-19`,
+    { headers: { Cookie: cookie } }
+  );
+  assert.equal(afterRepRes.status, 200);
+  const afterRep = await afterRepRes.json();
+  assert.equal(afterRep.summary.totalSales, beforeRep.summary.totalSales);
+  assert.equal(afterRep.summary.grossProfit, beforeRep.summary.grossProfit);
+  assert.equal(afterRep.summary.cogs, beforeRep.summary.cogs);
+
+  const afterWarRes = await fetch(`${baseUrl}/api/warranties`, {
+    headers: { Cookie: cookie },
+  });
+  const afterWars = (await afterWarRes.json()).warranties || [];
+  assert.ok(afterWars.some((w) => w.productId === prod.id && w.entryId === saleData.entry.id));
+
+  // Restore item and verify selling works again
+  const restRes = await fetch(`${baseUrl}/api/products/${encodeURIComponent(prod.id)}/restore`, {
+    method: 'POST',
+    headers: { Cookie: cookie },
+  });
+  assert.equal(restRes.status, 200);
+  const restData = await restRes.json();
+  assert.equal(restData.product.archived, false);
+
+  const allowedSale = await fetch(`${baseUrl}/api/transactions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      type: 'Sale',
+      date: '2026-12-19',
+      party: cust.id,
+      paymentMethod: 'Cash',
+      receivedAmount: 590,
+      items: [
+        {
+          productId: prod.id,
+          name: prod.name,
+          qty: 1,
+          unit: 'Piece',
+          rate: 590,
+          taxMode: 'With Tax',
+          taxRate: 18,
+          discount: 0,
+        },
+      ],
+    }),
+  });
+  assert.equal(allowedSale.status, 201);
+
+  const auditRes = await db.query(
+    `SELECT action FROM audit_logs WHERE entity_type = 'product' AND entity_id IN ($1, $2) ORDER BY created_at ASC`,
+    [tmpProd.id, prod.id]
+  );
+  const actions = auditRes.rows.map((r) => r.action);
+  assert.ok(actions.includes('delete'));
+  assert.ok(actions.includes('archive'));
+  assert.ok(actions.includes('restore'));
+});
+
+test('UI VM verifies three-dot menu, Delete Item modal, Archived filter, and billing exclusion', async () => {
+  const [appJs, scannerJs, warrantyJs, billingJs, reportsJs, shopJs] = await Promise.all([
+    fs.readFile(path.join(PUBLIC_DIR, 'app.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'scanner.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'warranty.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'billing.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'reports.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'shop.js'), 'utf8'),
+  ]);
+
+  const makeEl = (id = '') => ({
+    id,
+    innerHTML: '',
+    textContent: '',
+    value: '',
+    hidden: false,
+    open: false,
+    disabled: false,
+    style: {},
+    dataset: {},
+    elements: {},
+    className: '',
+    classList: {
+      set: new Set(),
+      toggle(cls, on) {
+        if (on) this.set.add(cls);
+        else this.set.delete(cls);
+      },
+      add(cls) {
+        this.set.add(cls);
+      },
+      remove(cls) {
+        this.set.delete(cls);
+      },
+    },
+    showModal() {
+      this.open = true;
+    },
+    close() {
+      this.open = false;
+    },
+    addEventListener() {},
+    setAttribute() {},
+    focus() {},
+    closest() {
+      return null;
+    },
+  });
+
+  const byId = new Map([
+    ['topbarInner', makeEl('topbarInner')],
+    ['mainWrap', makeEl('mainWrap')],
+    ['fabHost', makeEl('fabHost')],
+    ['footerNote', makeEl('footerNote')],
+    ['panel', makeEl('panel')],
+    ['dock', makeEl('dock')],
+    ['drawer', makeEl('drawer')],
+    ['modal', makeEl('modal')],
+    ['form', makeEl('form')],
+    ['fields', makeEl('fields')],
+    ['modalActions', makeEl('modalActions')],
+    ['modalSave', makeEl('modalSave')],
+    ['sheetHost', makeEl('sheetHost')],
+    ['printArea', makeEl('printArea')],
+  ]);
+
+  const ctx = {
+    document: {
+      body: makeEl('body'),
+      visibilityState: 'visible',
+      getElementById(id) {
+        if (!byId.has(id)) byId.set(id, makeEl(id));
+        return byId.get(id);
+      },
+      querySelectorAll() {
+        return [];
+      },
+      querySelector() {
+        return null;
+      },
+      addEventListener() {},
+    },
+    window: {
+      addEventListener() {},
+    },
+    navigator: {},
+    localStorage: {
+      getItem: () => null,
+      setItem: () => {},
+    },
+    panel: byId.get('panel'),
+    dock: byId.get('dock'),
+    drawer: byId.get('drawer'),
+    modal: byId.get('modal'),
+    form: byId.get('form'),
+    fields: byId.get('fields'),
+    topbarInner: byId.get('topbarInner'),
+    mainWrap: byId.get('mainWrap'),
+    fabHost: byId.get('fabHost'),
+    footerNote: byId.get('footerNote'),
+    location: { search: '' },
+    FormData: function FormData() {
+      this.entries = () => [];
+    },
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({}),
+    }),
+    alert(msg) {
+      throw new Error(`Unexpected alert: ${msg}`);
+    },
+    confirm: () => true,
+    setTimeout,
+    clearTimeout,
+    Date,
+    Intl,
+    crypto,
+    console,
+  };
+  ctx.window.document = ctx.document;
+  vm.createContext(ctx);
+  vm.runInContext(appJs, ctx);
+  vm.runInContext(scannerJs, ctx);
+  vm.runInContext(warrantyJs, ctx);
+  vm.runInContext(billingJs, ctx);
+  vm.runInContext(reportsJs, ctx);
+  vm.runInContext(shopJs, ctx);
+
+  vm.runInContext(
+    `
+    authState = { checked: true, authenticated: true, username: 'owner' };
+    dataState = { status: 'ready', error: '' };
+    state.products = [
+      { id: 'act-1', name: 'Galaxy Charger', code: 'GC1', category: 'Chargers', sale: 450, cost: 250, qty: 5, unit: 'Piece', archived: false },
+      { id: 'arc-1', name: 'Old Case', code: 'OC1', category: 'Cases', sale: 150, cost: 50, qty: 2, unit: 'Piece', archived: true }
+    ];
+    state.entries = [{ id: 'e-1', type: 'Sale', productId: 'act-1', amount: 450, items: [{ productId: 'act-1', qty: 1 }] }];
+    screen = 'items';
+    itemTab = 'PRODUCT';
+    itemStockFilter = 'all';
+    render();
+    `,
+    ctx
+  );
+
+  // Active list shows Galaxy Charger with three-dot button, excludes archived Old Case
+  const panelHtml = byId.get('panel').innerHTML;
+  assert.ok(panelHtml.includes('Galaxy Charger'));
+  assert.ok(panelHtml.includes('data-menu-item="act-1"'));
+  assert.ok(!panelHtml.includes('Old Case'));
+
+  // Three-dot menu shows View Details, Edit Item, Adjust Stock, and red Delete Item with trash SVG
+  vm.runInContext(`openItemMenuSheet(state.products[0]);`, ctx);
+  const sheetHtml = byId.get('sheetHost').innerHTML;
+  assert.ok(sheetHtml.includes('View Details'));
+  assert.ok(sheetHtml.includes('Edit Item'));
+  assert.ok(sheetHtml.includes('Adjust Stock'));
+  assert.ok(sheetHtml.includes('class="list-row danger" id="itemMenuDelete"'));
+  assert.ok(sheetHtml.includes('Delete Item'));
+  assert.ok(sheetHtml.includes('<path d="M3 6h18"'));
+
+  // Delete confirmation popup shows title, item name, stock qty, warning, Cancel, red Delete
+  vm.runInContext(`confirmDeleteProduct(state.products[0]);`, ctx);
+  assert.equal(byId.get('modal').open, true);
+  const fieldsHtml = byId.get('fields').innerHTML;
+  const actionsHtml = byId.get('modalActions').innerHTML;
+  assert.ok(fieldsHtml.includes('Delete Item?'));
+  assert.ok(fieldsHtml.includes('Galaxy Charger'));
+  assert.ok(fieldsHtml.includes('Current Stock: <b>5 Piece</b>'));
+  assert.ok(fieldsHtml.includes('Stock Warning:'));
+  assert.ok(actionsHtml.includes('>Cancel<'));
+  assert.ok(actionsHtml.includes('class="red" id="modalSave">Delete<'));
+
+  // Detail page top-right menu contains itemDetailMenu
+  vm.runInContext(`selected = 'act-1'; screen = 'detail'; render();`, ctx);
+  assert.ok(byId.get('topbarInner').innerHTML.includes('data-act="itemDetailMenu"'));
+
+  // Archived filter shows archived item + Restore Item option
+  vm.runInContext(`screen = 'items'; itemStockFilter = 'archived'; render();`, ctx);
+  const arcPanelHtml = byId.get('panel').innerHTML;
+  assert.ok(arcPanelHtml.includes('Old Case'));
+  assert.ok(!arcPanelHtml.includes('Galaxy Charger'));
+  vm.runInContext(`openItemMenuSheet(state.products[1]);`, ctx);
+  assert.ok(byId.get('sheetHost').innerHTML.includes('Restore Item'));
+
+  // Billing line-item picker excludes archived product & scanner rejects archived product
+  vm.runInContext(
+    `draftBill = newBillDraft('Sale'); draftLine = null; screen = 'addLineItem'; render();`,
+    ctx
+  );
+  const pickerHtml = byId.get('panel').innerHTML;
+  assert.ok(pickerHtml.includes('Galaxy Charger'));
+  assert.ok(!pickerHtml.includes('Old Case'));
+  assert.throws(
+    () =>
+      vm.runInContext(
+        `addScannedItemToDraftBill(newBillDraft('Sale'), { found: true, product: state.products[1], serializedUnit: null }, 'OC1', { isPurchase: false })`,
+        ctx
+      ),
+    /archived/i
+  );
 });

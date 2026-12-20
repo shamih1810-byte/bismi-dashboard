@@ -32,6 +32,10 @@ function addScannedItemToDraftBill(bill, lookup, rawCode, { isPurchase = false, 
   const prod = lookup?.product;
   const ser = lookup?.serializedUnit;
 
+  if (prod?.archived) {
+    throw new Error(`${prod.name} is archived. Restore it from Items -> Filter -> Archived Items before adding to a bill.`);
+  }
+
   if (ser) {
     if (!isPurchase && ser.status !== 'Available') {
       throw new Error(
@@ -277,7 +281,7 @@ function openScannerModal(opts = {}) {
       resultBox.innerHTML = '';
       return;
     }
-    const hits = state.products.filter((p) => matchesItemQuery(p, q)).slice(0, 5);
+    const hits = state.products.filter((p) => !p.archived && matchesItemQuery(p, q)).slice(0, 5);
     const serHits = (state.serializedUnits || [])
       .filter((u) => [u.imei1, u.imei2, u.serialNumber].some((x) => String(x || '').toLowerCase().includes(q)))
       .slice(0, 3);

@@ -356,6 +356,7 @@ function openItemFilterSheet() {
         ['pos', 'Positive stock (> 0)'],
         ['zero', 'Zero stock (0)'],
         ['neg', 'Negative stock (< 0)'],
+        ['archived', 'Archived Items'],
       ]
         .map(
           ([v, lbl]) =>
@@ -384,6 +385,133 @@ function openItemFilterSheet() {
         itemStockFilter = picked ? picked.value : 'all';
         closeSheet();
         render();
+      };
+    }
+  );
+}
+
+function getClientProductDependencySummary(p) {
+  const stockQty = Number(p.qty || 0);
+  const entryCount = (state.entries || []).filter(
+    (e) =>
+      e.productId === p.id ||
+      (Array.isArray(e.items) && e.items.some((it) => it.productId === p.id))
+  ).length;
+  const logCount = (state.log || []).filter((l) => l.productId === p.id).length;
+  const serialCount = (state.serializedUnits || []).filter((u) => u.productId === p.id).length;
+  const warrantyCount = (state.warranties || []).filter((w) => w.productId === p.id).length;
+  const hasDeps = stockQty !== 0 || entryCount > 0 || logCount > 0 || serialCount > 0 || warrantyCount > 0;
+  return { stockQty, entryCount, logCount, serialCount, warrantyCount, hasDeps };
+}
+
+function confirmDeleteProduct(p) {
+  if (!p) return;
+  const deps = getClientProductDependencySummary(p);
+  const stockBadge =
+    '<div style="background:#f5f8fc;border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin:10px 0">' +
+    '<div style="font-weight:700;font-size:15px">' +
+    esc(p.name) +
+    '</div>' +
+    '<div class="muted" style="font-size:13px;margin-top:4px">Current Stock: <b>' +
+    esc(qtyFmt(p.qty)) +
+    ' ' +
+    esc(p.unit || 'Piece') +
+    '</b></div></div>';
+
+  const stockWarning =
+    deps.stockQty !== 0
+      ? '<div style="background:#fff1f3;border:1px solid #fecdd3;color:#be123c;border-radius:10px;padding:9px 11px;font-size:13px;margin-bottom:10px">' +
+        '<b>Stock Warning:</b> This item still has ' +
+        esc(qtyFmt(p.qty)) +
+        ' unit(s) in stock. Deleting will NOT erase remaining stock or history.' +
+        '</div>'
+      : '';
+
+  const consequenceText = deps.hasDeps
+    ? '<p class="muted" style="margin:6px 0;font-size:13px;line-height:1.45">' +
+      'Because this item has remaining stock, transactions, stock logs, IMEI/serial records, or warranties, it will be <b>safely archived</b> instead of permanently erased. Historical invoices, GST reports, profits, and warranties remain intact, and you can restore it anytime from <b>Items → Filter → Archived Items</b>.' +
+      '</p>'
+    : '<p class="muted" style="margin:6px 0;font-size:13px;line-height:1.45">' +
+      'This item has zero stock and no recorded transactions or warranties. Deleting it will <b>permanently remove</b> this product from the database. This action cannot be undone.' +
+      '</p>';
+
+  openForm(
+    'Delete Item?',
+    stockBadge + stockWarning + consequenceText,
+    async () => {
+      const result = await api('/api/products/' + encodeURIComponent(p.id), {
+        method: 'DELETE',
+      });
+      await refreshState();
+      if (result?.action === 'deleted' && screen === 'detail' && selected === p.id) {
+        selected = null;
+        page('Items');
+      }
+    },
+    { btnClass: 'red', saveLabel: 'Delete' }
+  );
+}
+
+async function restoreProductAction(p) {
+  if (!p) return;
+  const res = await api('/api/products/' + encodeURIComponent(p.id) + '/restore', {
+    method: 'POST',
+  });
+  await refreshState();
+  if ((screen === 'items' || screen === 'homeItems') && itemStockFilter === 'archived') {
+    const remainingArchived = state.products.some((x) => x.archived);
+    if (!remainingArchived) itemStockFilter = 'all';
+  }
+  render();
+  return res;
+}
+
+function openItemMenuSheet(p) {
+  if (!p) return;
+  const archived = Boolean(p.archived);
+  openSheet(
+    p.name,
+    '<button type="button" class="list-row" id="itemMenuView">View Details</button>' +
+      '<button type="button" class="list-row" id="itemMenuEdit">Edit Item</button>' +
+      (!archived
+        ? '<button type="button" class="list-row" id="itemMenuAdjust">Adjust Stock</button>'
+        : '<button type="button" class="list-row" id="itemMenuRestore" style="color:var(--green);font-weight:700">Restore Item</button>') +
+      '<button type="button" class="list-row danger" id="itemMenuDelete" style="display:flex;align-items:center;gap:8px">' +
+      '<span style="display:inline-flex;width:16px;height:16px">' +
+      ICONS.trash +
+      '</span><span>Delete Item</span></button>',
+    () => {
+      document.getElementById('itemMenuView').onclick = () => {
+        closeSheet();
+        selected = p.id;
+        go('detail');
+      };
+      document.getElementById('itemMenuEdit').onclick = () => {
+        closeSheet();
+        edit(p);
+      };
+      const adjBtn = document.getElementById('itemMenuAdjust');
+      if (adjBtn) {
+        adjBtn.onclick = () => {
+          closeSheet();
+          selected = p.id;
+          adjustStock();
+        };
+      }
+      const restBtn = document.getElementById('itemMenuRestore');
+      if (restBtn) {
+        restBtn.onclick = async () => {
+          closeSheet();
+          try {
+            await restoreProductAction(p);
+          } catch (err) {
+            alert(err.message || 'Could not restore item.');
+          }
+        };
+      }
+      document.getElementById('itemMenuDelete').onclick = () => {
+        closeSheet();
+        confirmDeleteProduct(p);
       };
     }
   );
@@ -668,7 +796,7 @@ function setHeader(leftType, titleText, rightHtml = '', upper = false) {
 
 function renderCategoriesTab() {
   const map = new Map();
-  for (const p of state.products) {
+  for (const p of state.products.filter((x) => !x.archived)) {
     const cat = String(p.category || '').trim() || 'Uncategorized';
     const cur = map.get(cat) || { name: cat, count: 0, value: 0 };
     cur.count += 1;
@@ -699,7 +827,7 @@ function renderCategoriesTab() {
 
 function renderUnitsTab() {
   const map = new Map();
-  for (const p of state.products) {
+  for (const p of state.products.filter((x) => !x.archived)) {
     const unit = String(p.unit || 'Piece').trim() || 'Piece';
     map.set(unit, (map.get(unit) || 0) + 1);
   }
@@ -781,6 +909,7 @@ function render() {
     'saleForm',
     'purchaseForm',
     'addLineItem',
+    'importItems',
   ];
   document.body.classList.toggle('pale', paleScreens.includes(screen));
   fabHost.innerHTML = '';
@@ -950,6 +1079,9 @@ function render() {
       '<button type="button" class="icon-btn" data-act="itemOverflow" aria-label="More options">' +
       ICONS.dots +
       '</button>' +
+      '</div>' +
+      '<div class="btn-row" style="margin:8px 0 0">' +
+      btn('Import Items (.xlsx / .csv)', 'importItems') +
       '</div></div>' +
       '<div class="surface" id="list">' +
       rows() +
@@ -1065,8 +1197,10 @@ function render() {
       itemStockFilter !== 'all' || itemCategoryFilter
         ? '<div class="chips">' +
           (itemStockFilter !== 'all'
-            ? '<button type="button" class="chip active" data-clear-item-filter="stock">Stock: ' +
-              esc(itemStockFilter) +
+            ? '<button type="button" class="chip active" data-clear-item-filter="stock">' +
+              (itemStockFilter === 'archived'
+                ? 'Archived Items'
+                : 'Stock: ' + esc(itemStockFilter)) +
               ' ×</button>'
             : '') +
           (itemCategoryFilter
@@ -1090,6 +1224,9 @@ function render() {
       '<button type="button" class="square-btn" data-act="barcodeScan" aria-label="Barcode scanner">' +
       ICONS.barcode +
       '</button>' +
+      '</div>' +
+      '<div class="btn-row" style="margin:8px 0 0">' +
+      btn('Import Items (.xlsx / .csv)', 'importItems') +
       '</div></div>' +
       activeFilterChips +
       '<div class="surface" id="list">' +
@@ -1174,6 +1311,16 @@ function render() {
     return;
   }
 
+  if (screen === 'importItems') {
+    setHeader('back', 'Import Items');
+    panel.innerHTML =
+      typeof renderImportItemsView === 'function'
+        ? renderImportItemsView()
+        : '<div class="empty">Import module unavailable.</div>';
+    if (typeof bindImportItemsEvents === 'function') bindImportItemsEvents();
+    return;
+  }
+
   if (screen === 'detail') {
     const p = product();
     if (!p) {
@@ -1188,6 +1335,9 @@ function render() {
         '</button>' +
         '<button type="button" class="icon-btn" data-act="Edit item" aria-label="Edit item">' +
         ICONS.edit +
+        '</button>' +
+        '<button type="button" class="icon-btn" data-act="itemDetailMenu" aria-label="Item menu">' +
+        ICONS.dots +
         '</button>'
     );
     const photoHtml =
@@ -1220,6 +1370,9 @@ function render() {
       '<div class="card" style="margin:12px">' +
       '<h2 style="margin-bottom:4px">' +
       esc(p.name) +
+      (p.archived
+        ? ' <span class="status-pill st-expired" style="vertical-align:middle">Archived</span>'
+        : '') +
       '</h2>' +
       (p.desc ? '<p class="muted" style="margin:4px 0 12px">' + esc(p.desc) + '</p>' : '') +
       '<div class="item-stats-compact">' +
@@ -1267,10 +1420,12 @@ function render() {
       ledger(p.id) +
       '</div>';
 
-    fabHost.innerHTML =
-      '<button type="button" class="fab-center blue-fab" data-act="stock">' +
-      ICONS.plusCircle +
-      '<span>Adjust Stock</span></button>';
+    fabHost.innerHTML = p.archived
+      ? '<button type="button" class="fab-center primary" data-act="restoreDetailItem">' +
+        '<span>Restore Item</span></button>'
+      : '<button type="button" class="fab-center blue-fab" data-act="stock">' +
+        ICONS.plusCircle +
+        '<span>Adjust Stock</span></button>';
     return;
   }
 
@@ -1923,7 +2078,17 @@ async function act(a) {
       go('Reports');
       return;
     }
-    if (screen === 'detail') {
+    if (screen === 'importItems') {
+    setHeader('back', 'Import Items');
+    panel.innerHTML =
+      typeof renderImportItemsView === 'function'
+        ? renderImportItemsView()
+        : '<div class="empty">Import module unavailable.</div>';
+    if (typeof bindImportItemsEvents === 'function') bindImportItemsEvents();
+    return;
+  }
+
+  if (screen === 'detail') {
       go(backTarget === 'homeItems' ? 'homeItems' : 'items');
       return;
     }
@@ -1977,6 +2142,7 @@ async function act(a) {
     openSheet(
       'Items Options',
       '<button type="button" class="list-row" id="ioExcel">Export Items to Excel (.csv)</button>' +
+        '<button type="button" class="list-row" id="ioImport">Import Items (.xlsx / .xls / .csv)</button>' +
         '<button type="button" class="list-row" id="ioAddProd">Add Product</button>' +
         '<button type="button" class="list-row" id="ioAddServ">Add Service</button>' +
         '<button type="button" class="list-row" id="ioFields">Custom &amp; Optional Field Settings</button>',
@@ -1987,6 +2153,11 @@ async function act(a) {
             ['Item', 'Code', 'Category', 'Sale Price', 'Purchase Price', 'Stock', 'Unit'],
             ...state.products.map((p) => [p.name, p.code, p.category, p.sale, p.cost, p.qty, p.unit]),
           ]);
+        };
+        document.getElementById('ioImport').onclick = () => {
+          closeSheet();
+          if (typeof resetImportState === 'function') resetImportState();
+          go('importItems');
         };
         document.getElementById('ioAddProd').onclick = () => {
           closeSheet();
@@ -2003,6 +2174,10 @@ async function act(a) {
       }
     );
     return;
+  }
+  if (a === 'importItems') {
+    if (typeof resetImportState === 'function') resetImportState();
+    return go('importItems');
   }
   if (a === 'billingSettings') return openFieldConfigModal();
   if (a === 'barcodeScan') return openBarcodeModal();
@@ -2053,6 +2228,7 @@ async function act(a) {
     await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
     authState = { checked: true, authenticated: false, username: '' };
     state = emptyStoreState();
+    if (typeof resetImportState === 'function') resetImportState();
     dataState = { status: 'idle', error: '' };
     loginError = '';
     render();
@@ -2103,6 +2279,10 @@ async function act(a) {
   if (a === 'New Item') return edit(null, 'Product');
   if (a === 'New Service') return edit(null, 'Service');
   if (a === 'Edit item') return edit(product());
+  if (a === 'itemDetailMenu') return openItemMenuSheet(product());
+  if (a === 'restoreDetailItem') {
+    return restoreProductAction(product()).catch((err) => alert(err.message || 'Could not restore item.'));
+  }
   if (a === 'stock') return adjustStock();
   if (a === 'exportItem') {
     const p = product();
@@ -2549,6 +2729,14 @@ document.addEventListener('click', (e) => {
     return;
   }
 
+  const menuItemBtn = e.target.closest('[data-menu-item]');
+  if (menuItemBtn) {
+    e.stopPropagation();
+    const item = state.products.find((x) => x.id === menuItemBtn.dataset.menuItem);
+    if (item) openItemMenuSheet(item);
+    return;
+  }
+
   const rmTxChip = e.target.closest('[data-remove-tx-filter]');
   if (rmTxChip) {
     txFilterTypes = txFilterTypes.filter((t) => t !== rmTxChip.dataset.removeTxFilter);
@@ -2674,6 +2862,7 @@ async function boot() {
   } catch (err) {
     authState = { checked: true, authenticated: false, username: '' };
     state = emptyStoreState();
+    if (typeof resetImportState === 'function') resetImportState();
     dataState = { status: 'idle', error: '' };
     loginError = err.message || 'Could not connect to server.';
   }

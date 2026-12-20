@@ -736,6 +736,7 @@ test('migrations 004 & 005 preserve legacy records and historical non-GST invoic
     '004_invoice_settings.sql',
     '005_gst_invoice_upgrade.sql',
     '006_barcode_warranty_reports.sql',
+    '007_product_archiving.sql',
   ]);
 
   // Enable GST later in settings — historical non-GST sale must remain non-GST (RETAIL INVOICE)

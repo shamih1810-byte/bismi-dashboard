@@ -959,9 +959,10 @@ function renderAddLineItemPage() {
   setHeader('back', line.editIndex >= 0 ? 'Edit Item' : 'Add Items to ' + draftBill.type, '');
 
   const q = String(line.searchText || '').trim();
+  const activeProducts = state.products.filter((p) => !p.archived);
   const matchedProducts = q
-    ? state.products.filter((p) => matchesItemQuery(p, q)).slice(0, 8)
-    : state.products.slice(0, 8);
+    ? activeProducts.filter((p) => matchesItemQuery(p, q)).slice(0, 8)
+    : activeProducts.slice(0, 8);
 
   panel.innerHTML =
     '<div class="form-page">' +
@@ -1134,7 +1135,8 @@ function bindAddLineEvents(isPurchase) {
     line.name = e.target.value;
     const listEl = document.getElementById('liPickerList');
     const q = e.target.value.trim();
-    const hits = q ? state.products.filter((p) => matchesItemQuery(p, q)).slice(0, 8) : state.products.slice(0, 8);
+    const activeProducts = state.products.filter((p) => !p.archived);
+    const hits = q ? activeProducts.filter((p) => matchesItemQuery(p, q)).slice(0, 8) : activeProducts.slice(0, 8);
     listEl.innerHTML =
       hits
         .map(

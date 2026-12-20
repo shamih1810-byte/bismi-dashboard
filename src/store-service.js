@@ -210,6 +210,8 @@ function mapProduct(row) {
     warrantyProvider: row.warranty_provider || '',
     warrantyTerms: row.warranty_terms || '',
     warrantyExclusions: row.warranty_exclusions || '',
+    archived: Boolean(row.archived),
+    archivedAt: row.archived_at || null,
     customFields: parseJsonField(row.custom_fields, {}),
   };
 }
@@ -456,6 +458,8 @@ export async function exportBackup(db) {
       delete p.warrantyProvider;
       delete p.warrantyTerms;
       delete p.warrantyExclusions;
+      delete p.archived;
+      delete p.archivedAt;
       delete p.mrp;
       delete p.quality;
       delete p.customFields;
@@ -673,8 +677,8 @@ export async function lookupBarcode(db, rawCode) {
     };
   }
 
-  // 2. Check product primary code and extra_barcodes
-  const prodRes = await db.query('SELECT * FROM products');
+  // 2. Check product primary code and extra_barcodes (skip archived items unless lookup)
+  const prodRes = await db.query('SELECT * FROM products ORDER BY archived ASC');
   for (const row of prodRes.rows) {
     if (String(row.code || '').trim().toLowerCase() === lower) {
       return { found: true, matchedBy: 'code', product: mapProduct(row), serializedUnit: null };
@@ -877,6 +881,115 @@ export async function createOrUpdateProduct(db, input, existingId = null) {
   });
 }
 
+export async function getProductDependencies(tx, productId, prodRow) {
+  const [eiRes, eRes, slRes, serRes, wRes, clRes] = await Promise.all([
+    tx.query('SELECT COUNT(*)::int AS cnt FROM entry_items WHERE product_id = $1', [productId]),
+    tx.query('SELECT COUNT(*)::int AS cnt FROM entries WHERE product_id = $1', [productId]),
+    tx.query('SELECT COUNT(*)::int AS cnt FROM stock_logs WHERE product_id = $1', [productId]),
+    tx.query('SELECT COUNT(*)::int AS cnt FROM serialized_units WHERE product_id = $1', [productId]),
+    tx.query('SELECT COUNT(*)::int AS cnt FROM warranties WHERE product_id = $1', [productId]),
+    tx.query('SELECT COUNT(*)::int AS cnt FROM warranty_claims WHERE product_id = $1', [productId]),
+  ]);
+
+  const counts = {
+    remainingStock: Number(prodRow.qty || 0),
+    entryItems: Number(eiRes.rows[0]?.cnt || 0),
+    entries: Number(eRes.rows[0]?.cnt || 0),
+    stockLogs: Number(slRes.rows[0]?.cnt || 0),
+    serializedUnits: Number(serRes.rows[0]?.cnt || 0),
+    warranties: Number(wRes.rows[0]?.cnt || 0),
+    claims: Number(clRes.rows[0]?.cnt || 0),
+  };
+  const hasStock = counts.remainingStock !== 0;
+  const hasDependencies =
+    hasStock ||
+    counts.entryItems > 0 ||
+    counts.entries > 0 ||
+    counts.stockLogs > 0 ||
+    counts.serializedUnits > 0 ||
+    counts.warranties > 0 ||
+    counts.claims > 0;
+  return { hasStock, hasDependencies, counts };
+}
+
+export async function deleteOrArchiveProduct(db, productId) {
+  return db.withTransaction(async (tx) => {
+    const cur = await tx.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [productId]);
+    if (!cur.rows.length) {
+      throw new HttpError(404, 'Item not found.');
+    }
+    const prod = cur.rows[0];
+    const deps = await getProductDependencies(tx, productId, prod);
+
+    if (!deps.hasDependencies) {
+      await tx.query('DELETE FROM products WHERE id = $1', [productId]);
+      await logAudit(tx, {
+        entityType: 'product',
+        entityId: productId,
+        action: 'delete',
+        details: { name: prod.name, code: prod.code || '', mode: 'permanent' },
+      });
+      return {
+        action: 'deleted',
+        productId,
+        product: null,
+        dependencies: deps.counts,
+        message: `"${prod.name}" was permanently deleted.`,
+      };
+    }
+
+    const upd = await tx.query(
+      `UPDATE products
+       SET archived = TRUE, archived_at = COALESCE(archived_at, NOW()), updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [productId]
+    );
+    await logAudit(tx, {
+      entityType: 'product',
+      entityId: productId,
+      action: 'archive',
+      details: { name: prod.name, code: prod.code || '', mode: 'archived', dependencies: deps.counts },
+    });
+    return {
+      action: 'archived',
+      productId,
+      product: mapProduct(upd.rows[0]),
+      dependencies: deps.counts,
+      message: `"${prod.name}" was archived because it has existing stock or transaction/warranty history. All historical records remain preserved.`,
+    };
+  });
+}
+
+export async function restoreProduct(db, productId) {
+  return db.withTransaction(async (tx) => {
+    const cur = await tx.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [productId]);
+    if (!cur.rows.length) {
+      throw new HttpError(404, 'Item not found.');
+    }
+    const upd = await tx.query(
+      `UPDATE products
+       SET archived = FALSE, archived_at = NULL, updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [productId]
+    );
+    const restored = mapProduct(upd.rows[0]);
+    await logAudit(tx, {
+      entityType: 'product',
+      entityId: productId,
+      action: 'restore',
+      details: { name: restored.name, code: restored.code || '' },
+    });
+    return {
+      action: 'restored',
+      productId,
+      product: restored,
+      message: `"${restored.name}" has been restored to active inventory.`,
+    };
+  });
+}
+
 export async function adjustProductStock(db, productId, input) {
   const rawType = String(input.type || '');
   const qty = Number(input.qty);
@@ -904,6 +1017,9 @@ export async function adjustProductStock(db, productId, input) {
     const res = await tx.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [productId]);
     if (!res.rows.length) throw new HttpError(404, 'Item not found.');
     const product = res.rows[0];
+    if (Boolean(product.archived)) {
+      throw new HttpError(400, 'Restore this archived item before adjusting stock.');
+    }
 
     if (rawType === 'Sale' && !input.allowNegative && Number(product.qty) + change < 0) {
       throw new HttpError(400, 'Quantity exceeds available stock.');
@@ -1247,6 +1363,16 @@ async function applyTransactionInsideTx(tx, input, targetId = null, existingInvo
         throw new HttpError(404, 'Selected item was not found.');
       }
       const prod = prodRes.rows[0];
+      if (
+        !targetId &&
+        Boolean(prod.archived) &&
+        ['Sale', 'Sale Order', 'Purchase', 'Purchase Order'].includes(type)
+      ) {
+        throw new HttpError(
+          400,
+          `Item "${prod.name}" is archived. Restore it before using it in a new ${type}.`
+        );
+      }
       const delta = stockDir * neededQty;
       if (stockDir < 0 && !input.allowNegative && Number(prod.qty) + delta < 0) {
         throw new HttpError(400, `Quantity exceeds available stock for ${prod.name}.`);

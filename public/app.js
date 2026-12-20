@@ -75,6 +75,7 @@ const ICONS = {
   crown: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 18h18v2H3v-2zm0-2L5 7l5 4 2-6 2 6 5-4 2 9H3z"/></svg>',
   play: '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
   shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>',
 };
 
 function emptyStoreState() {
@@ -162,6 +163,12 @@ function matchesTxQuery(e, rawQuery) {
 }
 
 function itemMatchesFilters(p) {
+  const isArchived = Boolean(p.archived);
+  if (itemStockFilter === 'archived') {
+    if (!isArchived) return false;
+  } else if (isArchived) {
+    return false;
+  }
   const kind = p.kind === 'Service' ? 'Service' : 'Product';
   if (itemTab === 'PRODUCT' && kind !== 'Product') return false;
   if (itemTab === 'SERVICE' && kind !== 'Service') return false;
@@ -176,7 +183,10 @@ function itemMatchesFilters(p) {
 function rows() {
   const found = state.products.filter(itemMatchesFilters);
   if (!found.length) {
-    if (!state.products.length) {
+    if (itemStockFilter === 'archived' && !String(query || '').trim()) {
+      return '<div class="empty">No archived items.</div>';
+    }
+    if (!state.products.some((p) => !p.archived)) {
       const addAct = itemTab === 'SERVICE' ? 'New Service' : 'New Item';
       const addLabel = itemTab === 'SERVICE' ? 'Add service' : 'Add item';
       return (
@@ -207,12 +217,22 @@ function rows() {
         '</span>' +
         (sc ? '<span class="item-code">(' + esc(sc) + ')</span>' : '') +
         (cat ? '<span class="item-cat">' + esc(cat) + '</span>' : '') +
+        (p.archived
+          ? '<span class="item-cat" style="background:#fff1f3;color:#d8233a">Archived</span>'
+          : '') +
         '</div>' +
+        '<div style="display:flex;align-items:center;gap:4px;flex-shrink:0">' +
         '<button type="button" class="mini-ico" data-share-item="' +
         esc(p.id) +
         '" aria-label="Share item">' +
         ICONS.share +
         '</button>' +
+        '<button type="button" class="mini-ico" data-menu-item="' +
+        esc(p.id) +
+        '" aria-label="Item actions">' +
+        ICONS.dots +
+        '</button>' +
+        '</div>' +
         '</div>' +
         '<div class="item-stats-compact">' +
         '<div><small>Sale Price</small><span>' +

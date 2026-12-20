@@ -707,10 +707,14 @@ async function api(url, options = {}) {
   const isBinary =
     (typeof Blob === 'function' && reqBody instanceof Blob) ||
     (typeof ArrayBuffer === 'function' && reqBody instanceof ArrayBuffer);
-  if (reqBody && typeof reqBody === 'object' && !isFormData && !isBinary) {
+  if (isFormData) {
+    // Allow browser to set multipart/form-data Content-Type with boundary automatically
+    delete headers['Content-Type'];
+    delete headers['content-type'];
+  } else if (reqBody && typeof reqBody === 'object' && !isBinary) {
     reqBody = JSON.stringify(reqBody);
   }
-  if (reqBody && !isFormData && !headers['Content-Type']) {
+  if (reqBody && !isFormData && !isBinary && !headers['Content-Type'] && !headers['content-type']) {
     headers['Content-Type'] = 'application/json';
   }
   const res = await fetch(url, {
@@ -728,8 +732,9 @@ async function api(url, options = {}) {
       data = null;
     }
   }
-  if (res.status === 401 && typeof window.onAuthExpired === 'function') {
-    window.onAuthExpired();
+  if (res.status === 401) {
+    if (typeof window.onAuthExpired === 'function') window.onAuthExpired();
+    throw new Error((data && data.error) || 'Session expired. Please sign in again.');
   }
   if (!res.ok) {
     throw new Error((data && data.error) || `Request failed (${res.status})`);

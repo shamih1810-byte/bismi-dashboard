@@ -433,7 +433,7 @@ test('SW cache bumped to v7 and HTML enforces safe SVG pointer-events & dialog l
     fs.readFile(path.join(PUBLIC_DIR, 'sw.js'), 'utf8'),
     fs.readFile(path.join(PUBLIC_DIR, 'index.html'), 'utf8'),
   ]);
-  assert.ok(swJs.includes("STATIC_CACHE = 'bm-static-v8'"));
+  assert.ok(swJs.includes("STATIC_CACHE = 'bm-static-v9'"));
   assert.ok(swJs.includes("'/import.js'"));
   assert.ok(html.includes('<dialog id="confirmDialog">'));
   assert.ok(html.includes('pointer-events:none'));

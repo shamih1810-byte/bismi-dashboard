@@ -101,6 +101,7 @@ const HEADER_ALIASES = {
   ],
   taxMode: [
     'inclusive of tax',
+    'tax inclusive',
     'sale price tax type',
     'tax mode',
     'tax type',
@@ -196,7 +197,9 @@ export function detectColumnMapping(headers) {
       if (usedFields.has(field.key)) continue;
       const aliases = HEADER_ALIASES[field.key] || [];
       const matched = aliases.some(
-        (a) => a.length >= 3 && (norm === a || norm.startsWith(a + ' ') || norm.endsWith(' ' + a) || norm.includes(a))
+        (a) =>
+          a.length >= 5 &&
+          (norm === a || norm.startsWith(a + ' ') || norm.endsWith(' ' + a) || norm.includes(a))
       );
       if (matched) {
         mapping[rawHeader] = field.key;
@@ -294,6 +297,9 @@ export function validateUploadFormat(buf, cleanName, mimeType = '') {
     'application/x-msexcel',
     'application/x-dos_ms_excel',
     'application/xls',
+    'application/excel',
+    'application/x-excel',
+    'application/x-ole-storage',
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'application/zip',
     'text/csv',
@@ -491,7 +497,7 @@ function parseMoneyInput(val, label) {
   return { present: true, value: round2(n), error: '' };
 }
 
-function parseIntInput(val, label, { allowZero = true } = {}) {
+function parseIntInput(val, label, { allowZero = true, allowNegative = false } = {}) {
   if (val === undefined || val === null || String(val).trim() === '') {
     return { present: false, value: 0, error: '' };
   }
@@ -500,7 +506,7 @@ function parseIntInput(val, label, { allowZero = true } = {}) {
   if (!Number.isFinite(n) || !Number.isInteger(n)) {
     return { present: true, value: 0, error: `${label} must be a whole number (got "${val}")` };
   }
-  if (n < 0 || (!allowZero && n === 0)) {
+  if ((!allowNegative && n < 0) || (!allowZero && n === 0)) {
     return { present: true, value: 0, error: `${label} cannot be negative` };
   }
   return { present: true, value: n, error: '' };
@@ -530,7 +536,14 @@ function parseTaxModeInput(val) {
     return { present: false, value: 'Without tax' };
   }
   const s = String(val).trim().toLowerCase();
-  if (s.includes('with') || s.includes('inclusive') || s === 'yes' || s === 'true' || s === '1') {
+  if (
+    s.includes('with') ||
+    s.includes('inclusive') ||
+    s === 'yes' ||
+    s === 'y' ||
+    s === 'true' ||
+    s === '1'
+  ) {
     return { present: true, value: 'With tax' };
   }
   return { present: true, value: 'Without tax' };
@@ -643,7 +656,7 @@ export async function analyzeInventoryImport(db, { rows, mapping, mode = 'skip' 
     const saleParsed = parseMoneyInput(mapped.sale, 'Sale Price');
     const costParsed = parseMoneyInput(mapped.cost, 'Purchase Price');
     const mrpParsed = parseMoneyInput(mapped.mrp, 'MRP');
-    const qtyParsed = parseIntInput(mapped.qty, 'Stock Quantity');
+    const qtyParsed = parseIntInput(mapped.qty, 'Stock Quantity', { allowNegative: true });
     const minStockParsed = parseIntInput(mapped.lowStockThreshold, 'Min Stock Alert');
     const gstParsed = parseGstRateInput(mapped.gstRate);
     const taxModeParsed = parseTaxModeInput(mapped.taxMode);

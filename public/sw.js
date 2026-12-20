@@ -1,4 +1,14 @@
-const STATIC_CACHE = 'bm-static-v8';
+const STATIC_CACHE = 'bm-static-v9';
+const NETWORK_FIRST_ASSETS = [
+  '/manifest.webmanifest',
+  '/app.js',
+  '/scanner.js',
+  '/warranty.js',
+  '/billing.js',
+  '/reports.js',
+  '/import.js',
+  '/shop.js',
+];
 const PUBLIC_ASSETS = [
   '/manifest.webmanifest',
   '/assets/bismillah-logo.jpg',
@@ -46,6 +56,22 @@ self.addEventListener('fetch', (event) => {
   // Never cache API responses, auth checks, or HTML document navigations.
   if (url.pathname.startsWith('/api/') || request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
     event.respondWith(fetch(request, { cache: 'no-store' }));
+    return;
+  }
+
+  // Always fetch app scripts Network-First so browsers/PWAs never run stale client JS after deploys.
+  if (NETWORK_FIRST_ASSETS.includes(url.pathname)) {
+    event.respondWith(
+      fetch(request, { cache: 'no-cache' })
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(STATIC_CACHE).then((cache) => cache.put(request, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(request))
+    );
     return;
   }
 

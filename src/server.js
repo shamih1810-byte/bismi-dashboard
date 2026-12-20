@@ -581,8 +581,11 @@ export function createApp({ db, config }) {
       setHeaders(res, filePath) {
         if (filePath.endsWith('.webmanifest')) {
           res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-        } else if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        } else if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
           res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+        } else if (filePath.endsWith('.js')) {
+          res.setHeader('Cache-Control', 'no-cache, must-revalidate');
         }
       },
     })

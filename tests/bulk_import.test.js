@@ -749,11 +749,16 @@ test('UI client parseSelectedFile -> runImportPreview -> runImportCommit talks e
     ArrayBuffer,
     Uint8Array,
     btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
-    fetch: (url, opts = {}) =>
-      fetch(`${baseUrl}${url}`, {
+    fetch: (url, opts = {}) => {
+      if (opts.body instanceof FormData) {
+        assert.equal(opts.headers?.['Content-Type'], undefined);
+        assert.equal(opts.headers?.['content-type'], undefined);
+      }
+      return fetch(`${baseUrl}${url}`, {
         ...opts,
         headers: { ...(opts.headers || {}), Cookie: cookie },
-      }),
+      });
+    },
     alert: (m) => { throw new Error(`Unexpected alert: ${m}`); },
     confirm: () => true,
     setTimeout,
@@ -770,10 +775,11 @@ test('UI client parseSelectedFile -> runImportPreview -> runImportCommit talks e
 
   const wb = XLSX.utils.book_new();
   const ws = XLSX.utils.aoa_to_sheet([
-    ['Item Name*', 'Category', 'Barcode', 'Sale price', 'Purchase price', 'Current stock'],
-    ['E2E Wire Charger', 'Chargers', '004567', '349', '180', '6'],
+    ['Item Code', 'Item Name', 'HSN', 'Sale Price', 'Purchase Price', 'Discount Type', 'Sale Discount', 'Current Stock Quantity', 'Minimum Stock Quantity', 'Item Location', 'Tax Rate', 'Tax Inclusive'],
+    ['004567', 'E2E Wire Charger', '8504', '349', '180', 'Discount %', '0', '6', '2', '', '18', 'Y'],
+    ['004568', 'E2E Negative Stock Item', '', '200', '100', 'Discount %', '0', '-2', '0', '', '', 'N'],
   ]);
-  XLSX.utils.book_append_sheet(wb, ws, 'Items');
+  XLSX.utils.book_append_sheet(wb, ws, 'Sheet0');
   const xlsBuf = Buffer.from(XLSX.write(wb, { type: 'buffer', bookType: 'biff8' }));
 
   ctx.__rajeeFile = new File([xlsBuf], 'rajee.xls', { type: 'application/vnd.ms-excel' });
@@ -787,15 +793,27 @@ test('UI client parseSelectedFile -> runImportPreview -> runImportCommit talks e
 
   assert.equal(vm.runInContext('importState.error', ctx), '');
   assert.equal(vm.runInContext('importState.step', ctx), 'map');
-  assert.equal(vm.runInContext('importState.totalRows', ctx), 1);
+  assert.equal(vm.runInContext('importState.totalRows', ctx), 2);
+  assert.equal(vm.runInContext('importState.mapping["Discount Type"]', ctx), undefined);
+  assert.equal(vm.runInContext('importState.mapping["Tax Inclusive"]', ctx), 'taxMode');
 
   await vm.runInContext(`runImportPreview()`, ctx);
   assert.equal(vm.runInContext('importState.error', ctx), '');
   assert.equal(vm.runInContext('importState.step', ctx), 'preview');
-  assert.equal(vm.runInContext('importState.preview.counts.valid', ctx), 1);
+  assert.equal(vm.runInContext('importState.preview.counts.valid', ctx), 2);
+  assert.equal(vm.runInContext('importState.preview.counts.invalid', ctx), 0);
+  assert.equal(vm.runInContext('importState.preview.rows[0].parsed.basis', ctx), 'With tax');
+  assert.equal(vm.runInContext('importState.preview.rows[1].parsed.qty', ctx), -2);
+  assert.equal(vm.runInContext('importState.preview.rows[1].parsed.basis', ctx), 'Without tax');
 
   await vm.runInContext(`runImportCommit()`, ctx);
   assert.equal(vm.runInContext('importState.error', ctx), '');
   assert.equal(vm.runInContext('importState.step', ctx), 'done');
-  assert.equal(vm.runInContext('importState.result.summary.imported', ctx), 1);
+  assert.equal(vm.runInContext('importState.result.summary.imported', ctx), 2);
+
+  // Verify /sw.js and /import.js serve non-stale cache headers
+  const swHdrRes = await fetch(`${baseUrl}/sw.js`);
+  assert.ok(swHdrRes.headers.get('cache-control').includes('no-store'));
+  const impHdrRes = await fetch(`${baseUrl}/import.js`);
+  assert.ok(impHdrRes.headers.get('cache-control').includes('no-cache'));
 });

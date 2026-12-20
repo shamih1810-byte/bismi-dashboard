@@ -2,6 +2,7 @@ import 'dotenv/config';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import multer from 'multer';
 import { loadConfig } from './config.js';
 import { createDb, runMigrations } from './db.js';
 import { createAuthHelpers, SESSION_COOKIE } from './auth.js';
@@ -35,6 +36,7 @@ import {
 } from './warranty-service.js';
 import { generateAdvancedReports } from './reports-service.js';
 import {
+  MAX_IMPORT_BYTES,
   analyzeInventoryImport,
   executeInventoryImport,
   generateImportTemplateBuffer,
@@ -54,6 +56,14 @@ const NODE_MODULES_DIR = path.resolve(__dirname, '..', 'node_modules');
 export function createApp({ db, config }) {
   const app = express();
   const auth = createAuthHelpers(db, config);
+  const uploadSpreadsheet = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: MAX_IMPORT_BYTES, files: 1 },
+  });
+  const maybeMultipartFile = (req, res, next) => {
+    if (!req.is('multipart/form-data')) return next();
+    uploadSpreadsheet.single('file')(req, res, next);
+  };
 
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
@@ -216,9 +226,17 @@ export function createApp({ db, config }) {
     }
   });
 
-  app.post('/api/products/import/parse', async (req, res, next) => {
+  app.post('/api/products/import/parse', maybeMultipartFile, async (req, res, next) => {
     try {
-      const parsed = parseSpreadsheetUpload(req.body || {});
+      const payload = req.file
+        ? {
+            fileName: req.file.originalname,
+            fileBuffer: req.file.buffer,
+            mimeType: req.file.mimetype || '',
+            sheetName: String(req.body?.sheetName || ''),
+          }
+        : req.body || {};
+      const parsed = parseSpreadsheetUpload(payload);
       res.json(parsed);
     } catch (err) {
       next(err);
@@ -574,11 +592,23 @@ export function createApp({ db, config }) {
     if (err instanceof HttpError) {
       return res.status(err.status).json({ error: err.message });
     }
-    if (err?.type === 'entity.too.large') {
-      return res.status(413).json({ error: 'Payload too large.' });
+    if (err instanceof multer.MulterError) {
+      const msg =
+        err.code === 'LIMIT_FILE_SIZE'
+          ? 'Import file exceeds the 8 MB limit.'
+          : err.message || 'Invalid file upload.';
+      return res.status(400).json({ error: msg });
     }
-    console.error(err);
-    return res.status(500).json({ error: 'Internal server error.' });
+    if (err?.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Uploaded file or request exceeds the size limit.' });
+    }
+    if (err instanceof SyntaxError && err.status === 400) {
+      return res.status(400).json({ error: 'Invalid JSON request format.' });
+    }
+    console.error('Unhandled server error:', err?.message || 'Unexpected error');
+    return res
+      .status(500)
+      .json({ error: 'Could not process the request. Verify the file format and try again.' });
   });
 
   return app;

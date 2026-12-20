@@ -4,7 +4,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import * as XLSX from 'xlsx';
+import * as XLSX from '@e965/xlsx';
 import { createDb, runMigrations } from '../src/db.js';
 import { createApp } from '../src/server.js';
 import {
@@ -371,23 +371,144 @@ test('CSV manual mapping, duplicate prevention, Skip Duplicates, Update Existing
   );
   assert.equal(aud.rows[0].action, 'bulk_import');
 
-  // 2. Test BIFF8 legacy .xls workbook support
-  const xlsBase64 = buildXlsxBase64(
-    [
-      ['Item Name', 'Category', 'Barcode', 'Sale Price', 'Purchase Price', 'Qty'],
-      ['Silicone Case', 'Cases', 'SC-009', '299', '90', '8'],
-    ],
-    'xls'
-  );
+  // 2. Test BIFF8 legacy .xls workbook support via multipart/form-data (rajee.xls scenario)
+  // Multiple sheets (first sheet empty), merged banner heading, empty rows, trailing Total row, leading zeros & GST@18%
+  const wb = XLSX.utils.book_new();
+  const emptyWs = XLSX.utils.aoa_to_sheet([]);
+  const itemWs = XLSX.utils.aoa_to_sheet([
+    ['BISMILLAH MOBILES'],
+    ['Item Summary Report'],
+    [],
+    ['Item Name*', 'Category', 'Item code', 'Barcode', 'Sale price', 'Purchase price', 'Current stock', 'Tax Rate', 'Inclusive Of Tax', 'HSN', 'MRP', 'Base Unit'],
+    ['Samsung Fast Adapter', 'Chargers', '0042', '00890123', '699', '390', '14', 'GST@18%', 'Inclusive', '850440', '799', 'Piece'],
+    [],
+    ['Screen Guard Pro', 'Accessories', '0099', '00001234', '149', '40', '50', 'Exempt', 'Exclusive', '', '199', 'Piece'],
+    ['Total', '', '', '', '848', '430', '64', '', '', '', '', ''],
+  ]);
+  itemWs['!merges'] = [
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 11 } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: 11 } },
+  ];
+  XLSX.utils.book_append_sheet(wb, emptyWs, 'Overview');
+  XLSX.utils.book_append_sheet(wb, itemWs, 'Items');
+  const xlsBuf = Buffer.from(XLSX.write(wb, { type: 'buffer', bookType: 'biff8' }));
+  // Verify genuine OLE2 / BIFF8 magic signature (D0 CF 11 E0)
+  assert.equal(xlsBuf[0], 0xd0);
+  assert.equal(xlsBuf[1], 0xcf);
+  assert.equal(xlsBuf[2], 0x11);
+  assert.equal(xlsBuf[3], 0xe0);
+
+  const formMulti = new FormData();
+  formMulti.append('file', new Blob([xlsBuf], { type: 'application/vnd.ms-excel' }), 'rajee.xls');
   const xlsParse = await fetch(`${baseUrl}/api/products/import/parse`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Cookie: cookie },
-    body: JSON.stringify({ fileName: 'legacy-vyapar.xls', fileBase64: xlsBase64 }),
+    headers: { Cookie: cookie },
+    body: formMulti,
   });
   assert.equal(xlsParse.status, 200);
   const xlsData = await xlsParse.json();
-  assert.equal(xlsData.totalRows, 1);
-  assert.equal(xlsData.detectedMapping['Item Name'], 'name');
+  assert.equal(xlsData.fileName, 'rajee.xls');
+  assert.equal(xlsData.selectedSheet, 'Items');
+  assert.equal(xlsData.headerRowIndex, 4);
+  assert.equal(xlsData.totalRows, 2); // Skipped empty rows AND trailing "Total" summary row
+  assert.equal(xlsData.detectedMapping['Item Name*'], 'name');
+  assert.equal(xlsData.detectedMapping['Current stock'], 'qty');
+  assert.equal(xlsData.detectedMapping['Tax Rate'], 'gstRate');
+  assert.equal(xlsData.rows[0].raw['Barcode'], '00890123');
+  assert.equal(xlsData.rows[0].raw['Item code'], '0042');
+  assert.equal(xlsData.rows[1].raw['Barcode'], '00001234');
+
+  const xlsPrev = await (
+    await fetch(`${baseUrl}/api/products/import/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ rows: xlsData.rows, mapping: xlsData.detectedMapping, mode: 'skip' }),
+    })
+  ).json();
+  assert.equal(xlsPrev.counts.valid, 2);
+  assert.equal(xlsPrev.rows[0].parsed.code, '00890123');
+  assert.deepEqual(xlsPrev.rows[0].parsed.extraBarcodes, ['0042']);
+  assert.equal(xlsPrev.rows[0].parsed.gstRate, 18);
+  assert.equal(xlsPrev.rows[1].parsed.gstRate, 0);
+
+  const xlsCommit = await fetch(`${baseUrl}/api/products/import/commit`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      fileName: xlsData.fileName,
+      rows: xlsData.rows,
+      mapping: xlsData.detectedMapping,
+      mode: 'skip',
+    }),
+  });
+  assert.equal(xlsCommit.status, 201);
+
+  const lzLookup = await (
+    await fetch(`${baseUrl}/api/barcode/lookup?code=00890123`, { headers: { Cookie: cookie } })
+  ).json();
+  assert.equal(lzLookup.found, true);
+  assert.equal(lzLookup.product.name, 'Samsung Fast Adapter');
+  assert.equal(lzLookup.product.code, '00890123');
+
+  // 3. Test HTML-disguised .xls and CSV leading zeros via multipart/form-data
+  const htmlXls = Buffer.from(
+    '<html><body><table><tr><th>Item Name</th><th>Sale Price</th><th>Qty</th></tr><tr><td>Legacy HTML Item</td><td>500</td><td>3</td></tr></table></body></html>',
+    'utf8'
+  );
+  const htmlForm = new FormData();
+  htmlForm.append('file', new Blob([htmlXls], { type: 'application/vnd.ms-excel' }), 'legacy-html.xls');
+  const htmlRes = await fetch(`${baseUrl}/api/products/import/parse`, {
+    method: 'POST',
+    headers: { Cookie: cookie },
+    body: htmlForm,
+  });
+  assert.equal(htmlRes.status, 200);
+  const htmlParsed = await htmlRes.json();
+  assert.equal(htmlParsed.totalRows, 1);
+  assert.equal(htmlParsed.rows[0].raw['Item Name'], 'Legacy HTML Item');
+
+  const csvLzForm = new FormData();
+  csvLzForm.append(
+    'file',
+    new Blob([Buffer.from('Item Name,Barcode,Sale Price\nCSV Leading Zero,00789,120\n', 'utf8')], {
+      type: 'text/csv',
+    }),
+    'leading-zero.csv'
+  );
+  const csvLzRes = await fetch(`${baseUrl}/api/products/import/parse`, {
+    method: 'POST',
+    headers: { Cookie: cookie },
+    body: csvLzForm,
+  });
+  assert.equal(csvLzRes.status, 200);
+  assert.equal((await csvLzRes.json()).rows[0].raw['Barcode'], '00789');
+
+  // 4. Verify clear 400 error responses (NEVER HTTP 500 "Internal server error.")
+  const badJsonRes = await fetch(`${baseUrl}/api/products/import/parse`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: '[object Object]',
+  });
+  assert.equal(badJsonRes.status, 400);
+
+  const pdfFakeForm = new FormData();
+  pdfFakeForm.append('file', new Blob([Buffer.from('%PDF-1.4 fake pdf')], { type: 'application/vnd.ms-excel' }), 'rajee.xls');
+  const pdfFakeRes = await fetch(`${baseUrl}/api/products/import/parse`, {
+    method: 'POST',
+    headers: { Cookie: cookie },
+    body: pdfFakeForm,
+  });
+  assert.equal(pdfFakeRes.status, 400);
+  assert.match((await pdfFakeRes.json()).error, /not a valid spreadsheet/i);
+
+  const badMimeForm = new FormData();
+  badMimeForm.append('file', new Blob([xlsBuf], { type: 'image/png' }), 'rajee.xls');
+  const badMimeRes = await fetch(`${baseUrl}/api/products/import/parse`, {
+    method: 'POST',
+    headers: { Cookie: cookie },
+    body: badMimeForm,
+  });
+  assert.equal(badMimeRes.status, 400);
 });
 
 test('atomic rollback prevents partial import on database failure', async () => {
@@ -561,4 +682,120 @@ test('UI VM renders Import Items entry point, column mapper, overwrite gate, and
   assert.ok(importHtml.includes('Column Mapping'));
   assert.ok(importHtml.includes('Explicit Confirmation Required'));
   assert.ok(importHtml.includes('id="impCommitBtn" disabled'));
+});
+
+test('UI client parseSelectedFile -> runImportPreview -> runImportCommit talks end-to-end with live HTTP server', async () => {
+  const cookie = await loginCookie();
+  const [appJs, scannerJs, warrantyJs, billingJs, reportsJs, importJs, shopJs] = await Promise.all([
+    fs.readFile(path.join(PUBLIC_DIR, 'app.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'scanner.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'warranty.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'billing.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'reports.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'import.js'), 'utf8'),
+    fs.readFile(path.join(PUBLIC_DIR, 'shop.js'), 'utf8'),
+  ]);
+
+  const byId = new Map();
+  const makeEl = (id = '') => ({
+    id,
+    innerHTML: '',
+    textContent: '',
+    value: '',
+    hidden: false,
+    open: false,
+    disabled: false,
+    style: {},
+    dataset: {},
+    elements: {},
+    className: '',
+    classList: { toggle() {}, add() {}, remove() {} },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    addEventListener() {},
+  });
+  for (const id of ['topbarInner', 'mainWrap', 'fabHost', 'footerNote', 'panel', 'dock', 'drawer', 'modal', 'form', 'fields', 'modalActions', 'sheetHost', 'printArea']) {
+    byId.set(id, makeEl(id));
+  }
+
+  const ctx = {
+    document: {
+      body: makeEl('body'),
+      visibilityState: 'visible',
+      getElementById(id) {
+        if (!byId.has(id)) byId.set(id, makeEl(id));
+        return byId.get(id);
+      },
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      addEventListener() {},
+    },
+    window: { addEventListener() {} },
+    navigator: {},
+    localStorage: { getItem: () => null, setItem: () => {} },
+    panel: byId.get('panel'),
+    dock: byId.get('dock'),
+    drawer: byId.get('drawer'),
+    modal: byId.get('modal'),
+    form: byId.get('form'),
+    fields: byId.get('fields'),
+    topbarInner: byId.get('topbarInner'),
+    mainWrap: byId.get('mainWrap'),
+    fabHost: byId.get('fabHost'),
+    footerNote: byId.get('footerNote'),
+    location: { search: '' },
+    FormData,
+    Blob,
+    ArrayBuffer,
+    Uint8Array,
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    fetch: (url, opts = {}) =>
+      fetch(`${baseUrl}${url}`, {
+        ...opts,
+        headers: { ...(opts.headers || {}), Cookie: cookie },
+      }),
+    alert: (m) => { throw new Error(`Unexpected alert: ${m}`); },
+    confirm: () => true,
+    setTimeout,
+    Date,
+    Intl,
+    crypto,
+    console,
+  };
+  ctx.window.document = ctx.document;
+  vm.createContext(ctx);
+  for (const s of [appJs, scannerJs, warrantyJs, billingJs, reportsJs, importJs, shopJs]) {
+    vm.runInContext(s, ctx);
+  }
+
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['Item Name*', 'Category', 'Barcode', 'Sale price', 'Purchase price', 'Current stock'],
+    ['E2E Wire Charger', 'Chargers', '004567', '349', '180', '6'],
+  ]);
+  XLSX.utils.book_append_sheet(wb, ws, 'Items');
+  const xlsBuf = Buffer.from(XLSX.write(wb, { type: 'buffer', bookType: 'biff8' }));
+
+  ctx.__rajeeFile = new File([xlsBuf], 'rajee.xls', { type: 'application/vnd.ms-excel' });
+  await vm.runInContext(`
+    authState = { checked: true, authenticated: true, username: 'owner' };
+    dataState = { status: 'ready', error: '' };
+    screen = 'importItems';
+    resetImportState();
+    parseSelectedFile(__rajeeFile, '');
+  `, ctx);
+
+  assert.equal(vm.runInContext('importState.error', ctx), '');
+  assert.equal(vm.runInContext('importState.step', ctx), 'map');
+  assert.equal(vm.runInContext('importState.totalRows', ctx), 1);
+
+  await vm.runInContext(`runImportPreview()`, ctx);
+  assert.equal(vm.runInContext('importState.error', ctx), '');
+  assert.equal(vm.runInContext('importState.step', ctx), 'preview');
+  assert.equal(vm.runInContext('importState.preview.counts.valid', ctx), 1);
+
+  await vm.runInContext(`runImportCommit()`, ctx);
+  assert.equal(vm.runInContext('importState.error', ctx), '');
+  assert.equal(vm.runInContext('importState.step', ctx), 'done');
+  assert.equal(vm.runInContext('importState.result.summary.imported', ctx), 1);
 });

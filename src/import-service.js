@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import * as XLSX from 'xlsx';
+import * as XLSX from '@e965/xlsx';
 import writeXlsxFile from 'write-excel-file/node';
 import { HttpError } from './store-service.js';
 
@@ -40,17 +40,42 @@ const HEADER_ALIASES = {
     'item',
     'particulars',
     'item title',
+    'goods description',
   ],
-  category: ['category', 'item category', 'product category', 'group', 'category name'],
+  category: ['category', 'item category', 'product category', 'category name', 'item group', 'group'],
   code: ['item code', 'code', 'sku', 'product code', 'item sku'],
-  barcode: ['barcode', 'bar code', 'ean', 'ean13', 'upc', 'scan code'],
-  sale: ['sale price', 'selling price', 'sales price', 'sale rate', 'selling rate', 'sale', 'rate'],
-  cost: ['purchase price', 'cost price', 'buy price', 'purchase rate', 'cost', 'landing cost'],
+  barcode: ['barcode', 'bar code', 'ean', 'ean 13', 'ean13', 'upc', 'scan code'],
+  sale: [
+    'sale price',
+    'selling price',
+    'sales price',
+    'sale rate',
+    'selling rate',
+    'sale price w o tax',
+    'sale price with tax',
+    'sale',
+    'rate',
+  ],
+  cost: [
+    'purchase price',
+    'cost price',
+    'buy price',
+    'purchase rate',
+    'purchase price w o tax',
+    'purchase price with tax',
+    'at price',
+    'cost',
+    'landing cost',
+  ],
   qty: [
     'opening stock qty',
     'opening stock',
+    'opening qty',
+    'current stock qty',
     'current stock',
+    'current qty',
     'available stock',
+    'available qty',
     'stock quantity',
     'stock qty',
     'closing quantity',
@@ -61,14 +86,26 @@ const HEADER_ALIASES = {
     'qty',
     'stock',
   ],
-  unit: ['unit', 'base unit', 'primary unit', 'uom'],
-  gstRate: ['gst rate', 'gst', 'gst percent', 'gst percentage', 'tax rate', 'tax', 'tax percent', 'tax percentage'],
+  unit: ['unit', 'base unit', 'primary unit', 'uom', 'measuring unit'],
+  gstRate: [
+    'gst rate',
+    'gst',
+    'gst percent',
+    'gst percentage',
+    'tax rate',
+    'tax',
+    'tax percent',
+    'tax percentage',
+    'igst rate',
+    'tax slab',
+  ],
   taxMode: [
     'inclusive of tax',
     'sale price tax type',
     'tax mode',
     'tax type',
     'tax preference',
+    'sale tax type',
     'with tax',
   ],
   hsn: ['hsn', 'hsn code', 'hsn sac', 'hsn sac code', 'sac', 'sac code'],
@@ -81,7 +118,14 @@ const HEADER_ALIASES = {
   imei2: ['imei 2', 'imei2'],
   serialNumber: ['serial number', 'serial no', 'serial', 'sn'],
   description: ['description', 'desc', 'item description', 'details', 'notes'],
-  lowStockThreshold: ['min stock', 'minimum stock qty', 'minimum stock', 'low stock', 'low stock threshold'],
+  lowStockThreshold: [
+    'min stock',
+    'min stock qty',
+    'minimum stock qty',
+    'minimum stock',
+    'low stock',
+    'low stock threshold',
+  ],
 };
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -166,7 +210,7 @@ export function detectColumnMapping(headers) {
 }
 
 function detectHeaderRowIndex(rawRows) {
-  const scanLimit = Math.min(15, rawRows.length);
+  const scanLimit = Math.min(25, rawRows.length);
   let bestIdx = 0;
   let bestScore = -1;
 
@@ -175,16 +219,118 @@ function detectHeaderRowIndex(rawRows) {
     const nonEmpty = row.map(cellToString).filter(Boolean);
     if (!nonEmpty.length) continue;
     const detected = detectColumnMapping(nonEmpty);
-    const matchCount = Object.keys(detected).length;
-    if (matchCount > bestScore && matchCount >= 1) {
-      bestScore = matchCount;
+    const vals = Object.values(detected);
+    if (!vals.length) continue;
+    // Prefer real multi-column table header rows with an Item Name column over merged title banners
+    const score = vals.length * 10 + (vals.includes('name') ? 5 : 0);
+    if (score > bestScore) {
+      bestScore = score;
       bestIdx = r;
     }
   }
 
-  if (bestScore >= 1) return bestIdx;
+  if (bestScore > 0) return bestIdx;
   const firstNonEmpty = rawRows.findIndex((r) => Array.isArray(r) && r.some((c) => cellToString(c) !== ''));
   return firstNonEmpty >= 0 ? firstNonEmpty : 0;
+}
+
+function sheetCellToString(cell) {
+  if (!cell || cell.t === 'z') return '';
+  if (cell.t === 's' || cell.t === 'str') {
+    return String(cell.v ?? '').trim();
+  }
+  if (cell.t === 'n') {
+    if (typeof cell.w === 'string' && /^0\d+$/.test(cell.w.trim())) {
+      return cell.w.trim();
+    }
+    if (Number.isFinite(cell.v)) {
+      return String(cell.v);
+    }
+  }
+  if (cell.t === 'b') return cell.v ? 'TRUE' : 'FALSE';
+  if (cell.t === 'd') {
+    return cell.v instanceof Date && !Number.isNaN(cell.v.getTime())
+      ? cell.v.toISOString().slice(0, 10)
+      : String(cell.w ?? cell.v ?? '').trim();
+  }
+  return String(cell.w ?? cell.v ?? '').trim();
+}
+
+function extractSheetGrid(sheet) {
+  if (!sheet || !sheet['!ref']) return [];
+  let range;
+  try {
+    range = XLSX.utils.decode_range(sheet['!ref']);
+  } catch {
+    return XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: '' });
+  }
+  const maxRows = Math.min(range.e.r + 1, MAX_IMPORT_ROWS + 35);
+  const maxCols = Math.min(range.e.c + 1, 100);
+  const rows = [];
+  for (let r = range.s.r; r < maxRows; r++) {
+    const arr = [];
+    for (let c = range.s.c; c < maxCols; c++) {
+      const addr = XLSX.utils.encode_cell({ r, c });
+      arr.push(sheetCellToString(sheet[addr]));
+    }
+    rows.push(arr);
+  }
+  return rows;
+}
+
+export function validateUploadFormat(buf, cleanName, mimeType = '') {
+  const extMatch = cleanName.match(/\.(xlsx|xls|csv)$/i);
+  if (!extMatch) {
+    throw new HttpError(400, 'Only .xlsx, .xls, and .csv files are supported.');
+  }
+  const ext = extMatch[1].toLowerCase();
+  const mime = String(mimeType || '').trim().toLowerCase().split(';')[0];
+
+  const allowedMimes = new Set([
+    '',
+    'application/octet-stream',
+    'application/vnd.ms-excel',
+    'application/msexcel',
+    'application/x-msexcel',
+    'application/x-dos_ms_excel',
+    'application/xls',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/zip',
+    'text/csv',
+    'application/csv',
+    'application/x-csv',
+    'text/plain',
+    'text/html',
+    'application/xml',
+    'text/xml',
+  ]);
+  if (!allowedMimes.has(mime)) {
+    throw new HttpError(
+      400,
+      `Unsupported file MIME type "${mime}". Please upload a valid .xlsx, .xls, or .csv file.`
+    );
+  }
+
+  // Reject disguised binary files (e.g. PDF, PNG, JPEG, ZIP for .xls)
+  const head4 = buf.subarray(0, 4);
+  const headAscii = head4.toString('ascii');
+  if (
+    headAscii === '%PDF' ||
+    (head4[0] === 0x89 && head4[1] === 0x50) || // PNG
+    (head4[0] === 0xff && head4[1] === 0xd8) || // JPEG
+    headAscii.startsWith('GIF8')
+  ) {
+    throw new HttpError(
+      400,
+      `The file "${cleanName}" is not a valid spreadsheet. Please export directly from Vyapar as Excel (.xls/.xlsx) or CSV.`
+    );
+  }
+  if (ext === 'xlsx' && headAscii.slice(0, 2) !== 'PK') {
+    throw new HttpError(
+      400,
+      `The file "${cleanName}" is not a valid .xlsx workbook. If it is a CSV or legacy .xls file, save it with the matching extension.`
+    );
+  }
 }
 
 export function decodeBase64File(fileBase64) {
@@ -199,40 +345,61 @@ export function decodeBase64File(fileBase64) {
   return buf;
 }
 
-export function parseSpreadsheetUpload({ fileName, fileBase64, sheetName = '' }) {
+export function parseSpreadsheetUpload({ fileName, fileBase64, fileBuffer, mimeType = '', sheetName = '' }) {
   const cleanName = String(fileName || '').trim();
   if (!cleanName || !/\.(xlsx|xls|csv)$/i.test(cleanName)) {
     throw new HttpError(400, 'Only .xlsx, .xls, and .csv files are supported.');
   }
 
-  const buf = decodeBase64File(fileBase64);
+  let buf;
+  if (Buffer.isBuffer(fileBuffer)) {
+    buf = fileBuffer;
+  } else if (fileBuffer instanceof Uint8Array) {
+    buf = Buffer.from(fileBuffer);
+  } else {
+    buf = decodeBase64File(fileBase64);
+  }
+  if (!buf.length) {
+    throw new HttpError(400, 'The uploaded file is empty.');
+  }
+  if (buf.length > MAX_IMPORT_BYTES) {
+    throw new HttpError(400, 'Import file exceeds the 8 MB limit.');
+  }
+
+  validateUploadFormat(buf, cleanName, mimeType);
+
   let workbook;
   try {
     workbook = XLSX.read(buf, { type: 'buffer', cellDates: false, raw: true });
   } catch (err) {
-    throw new HttpError(400, `Could not read spreadsheet: ${err.message || 'Invalid format'}`);
+    throw new HttpError(
+      400,
+      `Could not read "${cleanName}": ${err?.message || 'Unsupported or corrupted Excel format'}`
+    );
   }
 
   const sheetNames = Array.isArray(workbook?.SheetNames) ? workbook.SheetNames : [];
   if (!sheetNames.length) {
-    throw new HttpError(400, 'The uploaded workbook contains no sheets.');
+    throw new HttpError(400, 'The uploaded workbook contains no worksheets.');
+  }
+
+  const gridsBySheet = new Map();
+  for (const sn of sheetNames) {
+    gridsBySheet.set(sn, extractSheetGrid(workbook.Sheets[sn]));
   }
 
   const selectedSheet =
     sheetName && sheetNames.includes(sheetName)
       ? sheetName
-      : sheetNames.find((sn) => {
-          const ws = workbook.Sheets[sn];
-          const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: '' });
-          return rows.some((r) => Array.isArray(r) && r.some((c) => cellToString(c) !== ''));
-        }) || sheetNames[0];
+      : sheetNames.find((sn) =>
+          (gridsBySheet.get(sn) || []).some((r) => Array.isArray(r) && r.some((c) => cellToString(c) !== ''))
+        ) || sheetNames[0];
 
-  const sheet = workbook.Sheets[selectedSheet];
-  const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: '' });
+  const rawRows = gridsBySheet.get(selectedSheet) || [];
   if (!rawRows.length) {
-    throw new HttpError(400, `Sheet "${selectedSheet}" is empty.`);
+    throw new HttpError(400, `Worksheet "${selectedSheet}" is empty.`);
   }
-  if (rawRows.length > MAX_IMPORT_ROWS + 20) {
+  if (rawRows.length > MAX_IMPORT_ROWS + 30) {
     throw new HttpError(400, `Maximum ${MAX_IMPORT_ROWS} rows can be imported at one time.`);
   }
 
@@ -253,6 +420,13 @@ export function parseSpreadsheetUpload({ fileName, fileBase64, sheetName = '' })
     throw new HttpError(400, 'Could not find column headers in the uploaded file.');
   }
 
+  const detectedMapping = detectColumnMapping(headers);
+  const nameCol = Object.keys(detectedMapping).find((k) => detectedMapping[k] === 'name');
+  const codeCol = Object.keys(detectedMapping).find((k) => detectedMapping[k] === 'code');
+  const barCol = Object.keys(detectedMapping).find((k) => detectedMapping[k] === 'barcode');
+  const catCol = Object.keys(detectedMapping).find((k) => detectedMapping[k] === 'category');
+  const hsnCol = Object.keys(detectedMapping).find((k) => detectedMapping[k] === 'hsn');
+
   const rows = [];
   for (let r = headerRowIndex + 1; r < rawRows.length; r++) {
     const arr = Array.isArray(rawRows[r]) ? rawRows[r] : [];
@@ -264,6 +438,19 @@ export function parseSpreadsheetUpload({ fileName, fileBase64, sheetName = '' })
       obj[headers[c]] = val;
     }
     if (!hasValue) continue;
+
+    // Auto-skip trailing summary rows exported by Vyapar (e.g., "Total" / "Grand Total" with no item code/barcode/category/HSN)
+    const rawName = nameCol ? String(obj[nameCol] || '').trim().toLowerCase() : '';
+    if (
+      (rawName === 'total' || rawName === 'grand total') &&
+      !(codeCol && obj[codeCol]) &&
+      !(barCol && obj[barCol]) &&
+      !(catCol && obj[catCol]) &&
+      !(hsnCol && obj[hsnCol])
+    ) {
+      continue;
+    }
+
     rows.push({
       rowNumber: r + 1, // 1-based spreadsheet row number
       raw: { ...obj },
@@ -276,8 +463,6 @@ export function parseSpreadsheetUpload({ fileName, fileBase64, sheetName = '' })
   if (!rows.length) {
     throw new HttpError(400, 'No item data rows were found below the column headers.');
   }
-
-  const detectedMapping = detectColumnMapping(headers);
 
   return {
     fileName: cleanName,

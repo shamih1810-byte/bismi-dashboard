@@ -1,4 +1,4 @@
-const STATIC_CACHE = 'bm-static-v7';
+const STATIC_CACHE = 'bm-static-v8';
 const PUBLIC_ASSETS = [
   '/manifest.webmanifest',
   '/assets/bismillah-logo.jpg',

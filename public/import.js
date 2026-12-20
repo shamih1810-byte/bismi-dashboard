@@ -4,6 +4,7 @@ function makeEmptyImportState() {
   return {
     step: 'upload', // 'upload' | 'map' | 'preview' | 'importing' | 'done'
     fileName: '',
+    fileObj: null,
     fileBase64: '',
     sheetNames: [],
     selectedSheet: '',
@@ -356,25 +357,44 @@ function renderImportItemsView() {
 }
 
 async function parseSelectedFile(file, overrideSheet = '') {
+  const targetFile = file || importState.fileObj || null;
+  if (targetFile && targetFile.size > 8 * 1024 * 1024) {
+    importState.error = 'Import file exceeds the 8 MB limit.';
+    importState.progressText = '';
+    render();
+    return;
+  }
   importState.error = '';
   importState.progressText = 'Reading spreadsheet headers and detecting Vyapar columns…';
   render();
   try {
-    const base64 = file
-      ? arrayBufferToBase64(await file.arrayBuffer())
-      : importState.fileBase64;
-    const fName = file ? file.name : importState.fileName;
-    const parsed = await api('/api/products/import/parse', {
-      method: 'POST',
-      body: {
-        fileName: fName,
-        fileBase64: base64,
-        sheetName: overrideSheet,
-      },
-    });
+    let parsed;
+    if (targetFile && typeof FormData === 'function') {
+      const fd = new FormData();
+      fd.append('file', targetFile, targetFile.name);
+      if (overrideSheet) fd.append('sheetName', overrideSheet);
+      parsed = await api('/api/products/import/parse', {
+        method: 'POST',
+        body: fd,
+      });
+    } else {
+      const base64 = targetFile
+        ? arrayBufferToBase64(await targetFile.arrayBuffer())
+        : importState.fileBase64;
+      const fName = targetFile ? targetFile.name : importState.fileName;
+      parsed = await api('/api/products/import/parse', {
+        method: 'POST',
+        body: JSON.stringify({
+          fileName: fName,
+          fileBase64: base64,
+          sheetName: overrideSheet,
+        }),
+      });
+      importState.fileBase64 = base64;
+    }
     importState.step = 'map';
     importState.fileName = parsed.fileName;
-    importState.fileBase64 = base64;
+    if (targetFile) importState.fileObj = targetFile;
     importState.sheetNames = parsed.sheetNames || [];
     importState.selectedSheet = parsed.selectedSheet || '';
     importState.headerRowIndex = parsed.headerRowIndex || 1;
@@ -403,11 +423,11 @@ async function runImportPreview() {
   try {
     const preview = await api('/api/products/import/preview', {
       method: 'POST',
-      body: {
+      body: JSON.stringify({
         rows: importState.rows,
         mapping: importState.mapping,
         mode: importState.mode,
-      },
+      }),
     });
     importState.preview = preview;
     importState.step = 'preview';
@@ -432,13 +452,13 @@ async function runImportCommit() {
   try {
     const res = await api('/api/products/import/commit', {
       method: 'POST',
-      body: {
+      body: JSON.stringify({
         fileName: importState.fileName,
         rows: importState.rows,
         mapping: importState.mapping,
         mode: importState.mode,
         confirmOverwrite: Boolean(importState.confirmOverwrite),
-      },
+      }),
     });
     if (res?.state && typeof applyStatePayload === 'function') {
       applyStatePayload(res.state);

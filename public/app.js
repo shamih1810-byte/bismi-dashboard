@@ -702,12 +702,21 @@ function closeDrawerNav(opts = {}) {
 
 async function api(url, options = {}) {
   const headers = { ...(options.headers || {}) };
-  if (options.body && !(options.body instanceof FormData)) {
+  let reqBody = options.body;
+  const isFormData = typeof FormData === 'function' && reqBody instanceof FormData;
+  const isBinary =
+    (typeof Blob === 'function' && reqBody instanceof Blob) ||
+    (typeof ArrayBuffer === 'function' && reqBody instanceof ArrayBuffer);
+  if (reqBody && typeof reqBody === 'object' && !isFormData && !isBinary) {
+    reqBody = JSON.stringify(reqBody);
+  }
+  if (reqBody && !isFormData && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
   const res = await fetch(url, {
     credentials: 'same-origin',
     ...options,
+    body: reqBody,
     headers,
   });
   const text = await res.text();

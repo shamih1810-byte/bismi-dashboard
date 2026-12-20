@@ -22,15 +22,16 @@
   ],
   "license": "ISC",
   "dependencies": {
+    "@e965/xlsx": "^0.20.3",
     "@zxing/library": "^0.21.3",
     "dejavu-fonts-ttf": "^2.37.3",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
     "jsbarcode": "^3.12.3",
+    "multer": "^2.5.0",
     "pdfkit": "^0.21.0",
     "pg": "^8.20.0",
-    "write-excel-file": "^4.1.18",
-    "xlsx": "^0.18.5"
+    "write-excel-file": "^4.1.18"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.3"
